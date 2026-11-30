@@ -1050,6 +1050,7 @@ def build_gold_html(payload: dict) -> str:
     <div class="nav-bar">
       <a class="nav-pill" href="../">📈 국내 2대 지수 전략 (코스피200·코스닥150)</a>
       <a class="nav-pill active" href="./">🥇 원화 현물 금 전략 (KRX 금현물 · ACE 411060)</a>
+      <a class="nav-pill" href="../nasdaq/">🇺🇸 미국 나스닥100 전략 (TIGER 133690)</a>
     </div>
 
     <div class="topbar">

@@ -56,14 +56,17 @@ jobs:
       - name: Run KRW Spot Gold Signal Engine
         run: python signal_krw_gold.py
 
+      - name: Run TIGER NASDAQ-100 Signal Engine
+        run: python signal_nasdaq100.py
+
       - name: Commit and push updated signal dashboard
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/ace_krx_gold_nav.csv
+          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/ace_krx_gold_nav.csv data/tiger_nasdaq100_nav.csv
           if git diff --staged --quiet; then
             echo "No signal changes to commit."
           else
-            git commit -m "chore: update daily equity & KRW gold signals ($(TZ=Asia/Seoul date +'%Y-%m-%d'))"
+            git commit -m "chore: update daily equity, KRW gold & NASDAQ-100 signals ($(TZ=Asia/Seoul date +'%Y-%m-%d'))"
             git push
           fi
