@@ -1111,6 +1111,10 @@ def build_interactive_html(payload: dict) -> str:
     * {{ box-sizing:border-box; }}
     body {{ margin:0; font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","Apple SD Gothic Neo",sans-serif; background:var(--bg); color:var(--text); line-height:1.5; }}
     .wrap {{ max-width:1160px; margin:0 auto; padding:22px 16px 56px; }}
+    .nav-bar {{ display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }}
+    .nav-pill {{ text-decoration:none; padding:7px 14px; border-radius:999px; font-size:13px; font-weight:800; border:1px solid #d1d5db; background:#fff; color:#374151; transition:all 0.15s; }}
+    .nav-pill:hover {{ background:#eff6ff; border-color:#93c5fd; }}
+    .nav-pill.active {{ background:linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%); color:#fff; border-color:#1d4ed8; box-shadow:0 2px 8px rgba(29,78,216,0.28); }}
     .topbar {{ display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:8px; margin-bottom:14px; }}
     .topbar h1 {{ margin:0; font-size:22px; font-weight:800; letter-spacing:-0.4px; }}
     .topbar .meta {{ font-size:13px; color:var(--muted); }}
@@ -1207,6 +1211,10 @@ def build_interactive_html(payload: dict) -> str:
 </head>
 <body>
   <div class="wrap">
+    <div class="nav-bar">
+      <a class="nav-pill active" href="./">📈 국내 2대 지수 전략 (코스피200·코스닥150)</a>
+      <a class="nav-pill" href="./gold/">🥇 원화 현물 금 전략 (KRX 금현물 · ACE 411060)</a>
+    </div>
     <div class="topbar">
       <h1>📈 국내 2대 지수 모멘텀·켈리 + 코스닥150 단타 스윙</h1>
       <div class="meta">기준 거래일: <strong id="asOfDate">-</strong> (KOFIA 공식 종가) · 갱신: <span id="genAt">-</span></div>
