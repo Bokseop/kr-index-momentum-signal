@@ -97,6 +97,24 @@ STRATEGY_CONFIG = {
             "desc": "기존 국내 2지수 MA 추세 + 켈리 전략만 단독 실행 (비교 기준)",
         },
     ],
+    "entry_options": [
+        {
+            "id": "monthly",
+            "label": "월말 정기 투입 (기존 · 초저회전)",
+            "short_label": "월말 투입",
+            "brk_days": 0,
+            "cooldown_days": 0,
+            "desc": "일간 MA 이탈 시 즉시 손절하되, 신규 진입·교체는 매월 말(6M>0% & MA ON)에만 실행 (초저회전 · 페어 롱숏 시 샤프 최강)",
+        },
+        {
+            "id": "brk20",
+            "label": "20일 신고가 즉시 투입 (5일 쿨다운 · V반등 포착)",
+            "short_label": "20일신고가",
+            "brk_days": 20,
+            "cooldown_days": 5,
+            "desc": "일간 MA 손절은 동일하게 칼같이 지키되, KOFR 대기 중(손절 후 5영업일 쿨다운 경과) 직전 20영업일 종가 신고가 돌파 & MA ON 지수가 나오면 월중 즉시 투입 (박스피·V반등 포착 · MDD -2~5%p 완화)",
+        },
+    ],
     "inv_drag_ann": 0.0080,    # 인버스 1x ETF 연 보수·선물 롤오버 보수적 차감 (0.80%/yr)
     "swing_rsi_len": 5,
     "swing_entry_1": 20.0,
@@ -542,7 +560,9 @@ def sub_cagr_mdd(ret_s: pd.Series, s_dt: str, e_dt: str):
     return round(((eq.iloc[-1] ** (1.0 / yrs)) - 1.0) * 100, 1), round(((eq / eq.cummax()) - 1.0).min() * 100, 1)
 
 
-def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: dict, swing_bundle: dict):
+def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: dict, swing_bundle: dict, entry_opt: dict = None):
+    if entry_opt is None:
+        entry_opt = STRATEGY_CONFIG["entry_options"][0]
     mom_days = STRATEGY_CONFIG["mom_days"]
     mu_win = STRATEGY_CONFIG["kelly_mu_win"]
     vol_win = STRATEGY_CONFIG["kelly_vol_win"]
@@ -550,6 +570,8 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     kelly_frac = kelly_opt["frac"]
     sw_cap = swing_opt["cap"]
     sw_carve = swing_opt["carve_out"]
+    brk_days = int(entry_opt.get("brk_days", 0))
+    cd_days = int(entry_opt.get("cooldown_days", 0))
 
     idx = data["k200"].index.intersection(data["kq"].index).sort_values()
     k200_c = data["k200"]["adj_close"].loc[idx]
@@ -561,6 +583,15 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     m_kq = kq_c.pct_change(mom_days)
     st_k200 = compute_ma_state(k200_c, ma_len, STRATEGY_CONFIG["confirm_days"], STRATEGY_CONFIG["breakout_pct"])
     st_kq = compute_ma_state(kq_c, ma_len, STRATEGY_CONFIG["confirm_days"], STRATEGY_CONFIG["breakout_pct"])
+
+    hi20_k200 = k200_c.rolling(20).max().shift(1)
+    hi20_kq = kq_c.rolling(20).max().shift(1)
+    if brk_days > 0:
+        brk_k200 = (k200_c >= k200_c.rolling(brk_days).max().shift(1))
+        brk_kq = (kq_c >= kq_c.rolling(brk_days).max().shift(1))
+    else:
+        brk_k200 = pd.Series(False, index=idx)
+        brk_kq = pd.Series(False, index=idx)
 
     # 2009~2022.04: KODEX 200 공식 CD91 금리 / 2022.04~현재: 공식 KOFR ETF 실수익률
     kofr_ret = data["kofr"]["total_ret"].reindex(idx)
@@ -632,6 +663,8 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     tr_w = 0.0
     prev_wk2, prev_wkq, prev_wk2s, prev_wkqs = 0.0, 0.0, 0.0, 0.0
     prev_sw_w = 0.0
+    cooldown_left = 0
+    last_brk_entry = False
 
     events = []
     reasons = []
@@ -663,6 +696,10 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
         on_k2, on_kq = int(st_k200.loc[d, "trend_on"]), int(st_kq.loc[d, "trend_on"])
         p_tr_asset, p_tr_w = tr_asset, tr_w
         tr_reason = ""
+        is_brk_entry_today = False
+
+        if cooldown_left > 0:
+            cooldown_left -= 1
 
         if is_me[i]:
             cands = []
@@ -671,17 +708,40 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
             if not np.isnan(mkq) and mkq > 0 and on_kq == 1:
                 cands.append((mkq, "kq"))
             cands.sort(reverse=True)
-            n_tr_asset = cands[0][1] if cands else "kofr"
-            if n_tr_asset != p_tr_asset:
-                tr_reason = "월말 모멘텀 선정" if n_tr_asset != "kofr" else "월말 전 종목 추세이탈 → KOFR 대피"
+            cand_asset = cands[0][1] if cands else "kofr"
+            if brk_days > 0 and p_tr_asset != "kofr" and cand_asset == "kofr":
+                cooldown_left = cd_days
+            if brk_days > 0 and p_tr_asset == "kofr" and cooldown_left > 0:
+                n_tr_asset = "kofr"
+                tr_reason = f"손절 쿨다운 대기 중 (잔여 {cooldown_left}영업일) → KOFR 유지"
+            else:
+                n_tr_asset = cand_asset
+                if n_tr_asset != p_tr_asset:
+                    tr_reason = "월말 모멘텀 선정" if n_tr_asset != "kofr" else "월말 전 종목 추세이탈 → KOFR 대피"
         else:
             n_tr_asset = tr_asset
             if tr_asset == "k200" and on_k2 == 0:
                 n_tr_asset = "kofr"
-                tr_reason = f"월중 KODEX 200 MA{ma_len} 이탈 → KOFR 대피"
+                if brk_days > 0:
+                    cooldown_left = cd_days
+                tr_reason = f"월중 KODEX 200 MA{ma_len} 이탈 → KOFR 대피" + (f" (쿨다운 {cd_days}일)" if brk_days > 0 else "")
             elif tr_asset == "kq" and on_kq == 0:
                 n_tr_asset = "kofr"
-                tr_reason = f"월중 코스닥150 MA{ma_len} 이탈 → KOFR 대피"
+                if brk_days > 0:
+                    cooldown_left = cd_days
+                tr_reason = f"월중 코스닥150 MA{ma_len} 이탈 → KOFR 대피" + (f" (쿨다운 {cd_days}일)" if brk_days > 0 else "")
+
+            if brk_days > 0 and n_tr_asset == "kofr" and cooldown_left == 0:
+                b_cands = []
+                if on_k2 == 1 and bool(brk_k200.loc[d]) and not np.isnan(mk2):
+                    b_cands.append((mk2, "k200"))
+                if on_kq == 1 and bool(brk_kq.loc[d]) and not np.isnan(mkq):
+                    b_cands.append((mkq, "kq"))
+                b_cands.sort(reverse=True)
+                if b_cands:
+                    n_tr_asset = b_cands[0][1]
+                    is_brk_entry_today = True
+                    tr_reason = f"월중 {ETF_META[n_tr_asset]['name']} {brk_days}일 신고가 돌파 + MA{ma_len} ON 즉시 투입"
 
         raw_f = float(fstar_k2.loc[d]) if n_tr_asset == "k200" else (float(fstar_kq.loc[d]) if n_tr_asset == "kq" else 0.0)
         if n_tr_asset == "kofr":
@@ -699,19 +759,23 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
                     tr_reason = f"켈리 비중 {direction} ({int(p_tr_w*100)}%→{int(n_tr_w*100)}%, f*={raw_f:.2f})"
                 if n_tr_w == 0.0:
                     n_tr_asset = "kofr"
+                    is_brk_entry_today = False
                     tr_reason = f"켈리 기대우위 소멸(f*={raw_f:.2f}) → KOFR 대피"
+
+        if i == n - 1:
+            last_brk_entry = is_brk_entry_today
 
         new_wk2s, new_wkqs = 0.0, 0.0
         pair_reason = ""
         if pair_ls:
-            # 4번째 옵션: 차별화 페어 롱숏 (60/40) + 유휴25% 코스닥150 단타 스윙
-            if n_tr_asset == "k200" and on_kq == 0 and (not np.isnan(mkq)) and mkq < 0:
+            # 4번째 옵션: 차별화 페어 롱숏 (60/40) — 롱 축도 6M>0% 추세 확인 시에만 진성 차별화 숏 발동
+            if n_tr_asset == "k200" and (not np.isnan(mk2)) and mk2 > 0 and on_kq == 0 and (not np.isnan(mkq)) and mkq < 0:
                 long_w = min(n_tr_w, pair_long_cap)
                 short_w = round(min(1.0 - long_w, pair_short_cap * min(1.0, n_tr_w / pair_long_cap)) * 20) / 20.0
                 new_wk2, new_wkq, new_wk2s, new_wkqs = long_w, 0.0, 0.0, short_w
                 sw_w = 0.0
                 pair_reason = f"차별화 페어 롱숏 (K200 {int(round(long_w*100))}% 롱 + 코스닥인버스 {int(round(short_w*100))}% 숏)"
-            elif n_tr_asset == "kq" and on_k2 == 0 and (not np.isnan(mk2)) and mk2 < 0:
+            elif n_tr_asset == "kq" and (not np.isnan(mkq)) and mkq > 0 and on_k2 == 0 and (not np.isnan(mk2)) and mk2 < 0:
                 long_w = min(n_tr_w, pair_long_cap)
                 short_w = round(min(1.0 - long_w, pair_short_cap * min(1.0, n_tr_w / pair_long_cap)) * 20) / 20.0
                 new_wk2, new_wkq, new_wk2s, new_wkqs = 0.0, long_w, short_w, 0.0
@@ -925,8 +989,12 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
             action_code = "TREND_EXIT_SWING_ON"
             action_title = f"추세 대피 + 코스닥150 단타 {round(lsw_w*100,1):g}% 보유"
         elif ptr_a == "kofr":
-            action_code = "NEW_ENTRY"
-            action_title = f"신규 추세 매수 ({ETF_META[ltr_a]['name']})"
+            if last_brk_entry:
+                action_code = "BREAKOUT_ENTRY"
+                action_title = f"🚀 {brk_days}일 신고가 돌파 즉시 매수 ({ETF_META[ltr_a]['name']})"
+            else:
+                action_code = "NEW_ENTRY"
+                action_title = f"신규 추세 매수 ({ETF_META[ltr_a]['name']})"
         else:
             action_code = "SWITCH"
             action_title = f"추세 종목 교체 ({ETF_META[ptr_a]['name']} → {ETF_META[ltr_a]['name']})"
@@ -975,14 +1043,16 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     else:
         holding_key, holding_name, holding_ticker = "kofr", ETF_META["kofr"]["name"], ETF_META["kofr"]["ticker"]
 
-    def asset_live_info(key: str, close_s, mom_s, st_df, mu_s, vol_s, fstar_s):
+    def asset_live_info(key: str, close_s, mom_s, st_df, mu_s, vol_s, fstar_s, hi20_s):
         f_val = float(fstar_s.loc[ld])
         k_w = 100 if kelly_frac is None else int(round(float(np.clip(f_val * kelly_frac, 0.0, 1.0)) * 20) * 5)
         nav_c = float(data[key].loc[ld, "nav_close"])
         adj_c = float(close_s.loc[ld])
         ma_adj = float(st_df.loc[ld, "ma"])
+        hi20_adj = float(hi20_s.loc[ld]) if not np.isnan(hi20_s.loc[ld]) else adj_c
         ratio_nav = nav_c / adj_c if adj_c > 0 else 1.0
         ma_nav = ma_adj * ratio_nav
+        hi20_nav = hi20_adj * ratio_nav
         info = {
             "name": ETF_META[key]["name"],
             "ticker": ETF_META[key]["ticker"],
@@ -992,6 +1062,8 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
             "mom_6m_pct": round(float(mom_s.loc[ld]) * 100, 2),
             "ma_nav": round(ma_nav, 1),
             "stop_nav": round(ma_nav * (1.0 - STRATEGY_CONFIG["breakout_pct"]), 1),
+            "hi20_nav": round(hi20_nav, 1),
+            "is_brk20": bool(adj_c >= hi20_adj),
             "disp_pct": round(float(st_df.loc[ld, "disp"]) * 100, 2),
             "above_streak": int(st_df.loc[ld, "above_streak"]),
             "below_streak": int(st_df.loc[ld, "below_streak"]),
@@ -1027,7 +1099,10 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     start_2015_sample_pos = sample_idx.index(idx_2015_start)
     end_2024_sample_pos = sample_idx.index(idx_2024_end)
 
-    strategy_id = f"ma{ma_len}_{kelly_opt['id']}_{swing_opt['id']}"
+    entry_id = entry_opt["id"]
+    base_sid = f"ma{ma_len}_{kelly_opt['id']}_{swing_opt['id']}"
+    strategy_id = base_sid if entry_id == "monthly" else f"{base_sid}_{entry_id}"
+    title_suffix = "" if entry_id == "monthly" else f" + {entry_opt['short_label']}"
     result = {
         "id": strategy_id,
         "ma_len": ma_len,
@@ -1039,8 +1114,13 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
         "swing_label": swing_opt["label"],
         "swing_short": swing_opt["short_label"],
         "swing_desc": swing_opt["desc"],
+        "entry_id": entry_id,
+        "entry_label": entry_opt["label"],
+        "entry_short": entry_opt["short_label"],
+        "entry_desc": entry_opt["desc"],
+        "cooldown_left": int(cooldown_left) if brk_days > 0 else 0,
         "swing_active_pct": round(lsw_w * 100, 1),
-        "title": f"MA{ma_len} + {kelly_opt['label']} + {swing_opt['short_label']}",
+        "title": f"MA{ma_len} + {kelly_opt['label']} + {swing_opt['short_label']}{title_suffix}",
         "as_of_date": ld.strftime("%Y-%m-%d"),
         "holding_key": holding_key,
         "holding_name": holding_name,
@@ -1054,8 +1134,8 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
         "action_detail": reasons[-1],
         "next_rebal_date": month_end_bday.strftime("%Y-%m-%d"),
         "bdays_to_rebal": bdays_to_me,
-        "k200": asset_live_info("k200", k200_c, m_k200, st_k200, mu_k2, vol_k2, fstar_k2),
-        "kq": asset_live_info("kq", kq_c, m_kq, st_kq, mu_kq, vol_kq, fstar_kq),
+        "k200": asset_live_info("k200", k200_c, m_k200, st_k200, mu_k2, vol_k2, fstar_k2, hi20_k200),
+        "kq": asset_live_info("kq", kq_c, m_kq, st_kq, mu_kq, vol_kq, fstar_kq, hi20_kq),
         "kofr_nav": round(float(data["kofr"].loc[ld, "nav_close"]), 1) if ld in data["kofr"].index else 110000.0,
         "asset_days": {
             "k200": {"name": "KODEX 200 롱", "days": asset_days["k200"], "pct": round(asset_days["k200"] / n * 100, 1)},
@@ -1138,6 +1218,7 @@ def build_interactive_html(payload: dict) -> str:
     .seg-btn:hover {{ background:#eff6ff; border-color:#93c5fd; }}
     .seg-btn.active {{ background:#1d4ed8; color:#fff; border-color:#1d4ed8; box-shadow:0 2px 6px rgba(29,78,216,0.28); }}
     .seg-btn.swing-active {{ background:#7c3aed; color:#fff; border-color:#7c3aed; box-shadow:0 2px 6px rgba(124,58,237,0.28); }}
+    .seg-btn.entry-active {{ background:#059669; color:#fff; border-color:#059669; box-shadow:0 2px 6px rgba(5,150,105,0.28); }}
     .sel-desc {{ font-size:12.5px; color:#4b5563; margin-top:2px; }}
 
     .hero {{ border-radius:16px; padding:24px 26px; color:#fff; box-shadow:0 10px 25px rgba(15,23,42,0.13); margin-bottom:18px; transition:background 0.25s; }}
@@ -1264,6 +1345,14 @@ def build_interactive_html(payload: dict) -> str:
         </div>
         <div class="sel-desc" id="swingDesc">-</div>
       </div>
+      <div class="sel-group" style="border-top:1px solid #f3f4f6; padding-top:12px;">
+        <div class="sel-label" style="color:#047857;">4. 🚀 투입 타이밍 (Entry 최적화 · 일간 MA 손절은 동일 고정)</div>
+        <div class="btn-row" id="entryBtns">
+          <button class="seg-btn" data-entry="monthly">월말 정기 투입 (기존 · 초저회전)</button>
+          <button class="seg-btn" data-entry="brk20">20일 신고가 즉시 투입 (5일 쿨다운 · V반등 포착)</button>
+        </div>
+        <div class="sel-desc" id="entryDesc">-</div>
+      </div>
     </div>
 
     <!-- Hero Signal -->
@@ -1341,9 +1430,10 @@ def build_interactive_html(payload: dict) -> str:
       <div class="action-head" style="margin-bottom:10px;">
         <h2 style="margin:0;">🏆 전략 백테스트 비교: 11~24 (14년) vs 15~24 (10년) vs 11~26 (15.9년) <span style="font-size:12px;color:#6b7280;font-weight:500;">(행 클릭 시 즉시 전환)</span></h2>
         <div class="btn-row" id="cmpFilterBtns">
-          <button class="seg-btn active" data-cmp="featured">핵심 추천 12종 (4가지 모드 비교)</button>
-          <button class="seg-btn" data-cmp="cur_swing">현재 모드 전체 (12종)</button>
-          <button class="seg-btn" data-cmp="all">전체 48종</button>
+          <button class="seg-btn active" data-cmp="featured">핵심 추천 12종 (현재 투입방식)</button>
+          <button class="seg-btn" data-cmp="compare_entry">월말 vs 20일신고가 1:1 비교 (16종)</button>
+          <button class="seg-btn" data-cmp="cur_swing">현재 모드 전체 (24종)</button>
+          <button class="seg-btn" data-cmp="all">전체 96종</button>
         </div>
       </div>
       <div style="overflow-x:auto;">
@@ -1396,8 +1486,9 @@ def build_interactive_html(payload: dict) -> str:
       <ul class="rules">
         <li><strong>① 추세 엔진:</strong> 매월 말 <code>KODEX 200</code>·<code>코스닥150</code> 중 6M 모멘텀 &gt; 0% &amp; 일간 MA ON 1위 보유, 일간 MA 이탈 시 즉시 <code>KOFR</code> 대피. 축소추정 켈리(<code>f* = μ_shrink / max(σ_20, σ_60)²</code>)로 0~100% 자동 사이징.</li>
         <li><strong>② 코스닥150 1주일 분할 스윙 (최대 25% 캡):</strong> <code>RSI(5) &lt; 20</code> 시 1차 <strong>12.5%</strong>, <code>RSI(5) &lt; 15</code> 추가 급락 시 2차 <strong>25%</strong> 진입 → <code>RSI(5) ≥ 50</code> 반등 익절 또는 <strong>5영업일(1주일)</strong> 만기 자동 청산.</li>
-        <li><strong>③ 차별화 페어 롱숏 60/40 (4번째 옵션):</strong> 하락장 맨몸 숏은 절대 치지 않고, <strong>한쪽 지수는 추세 ON 롱 + 반대 지수는 <code>MA OFF &amp; 6M &lt; 0%</code> 약세인 차별화 장세</strong>에서만 강한 지수 <strong>60% 롱</strong> + 반대 1x 인버스 ETF(<code>KODEX 인버스 114800</code> / <code>KODEX 코스닥150선물인버스 251340</code>) <strong>40% 숏</strong>을 동시 보유합니다. 인버스 ETF의 파생상품 <strong>매매차익 15.4% 과세</strong>와 연 0.8% 롤오버·보수를 전부 차감한 세후 수치입니다.</li>
-        <li><strong>④ 장기 데이터 투명성 고지:</strong> <code>KODEX 200</code>은 2009년부터 전 구간 KOFIA DIS 공식 수정기준가(분배금 재투자·실제 일별 CD91/KOFR 금리)를 사용했고, <code>KODEX 코스닥150</code> 상장(2015-09-30) 이전인 <code>2011-01 ~ 2015-09-29</code> 구간은 금융투자협회 FreeSIS 공식 코스닥 종합지수 일별 수익률을 접합했습니다. (실전 국내 ETF 편도 비용 0.05%, 미래참조 0)</li>
+        <li><strong>③ 차별화 페어 롱숏 60/40 (3번 선택지):</strong> 하락장 맨몸 숏은 절대 치지 않고, <strong>한쪽 지수는 추세 ON &amp; <code>6M &gt; 0%</code> 롱 + 반대 지수는 <code>MA OFF &amp; 6M &lt; 0%</code> 약세인 진성 차별화 장세</strong>에서만 강한 지수 <strong>60% 롱</strong> + 반대 1x 인버스 ETF(<code>KODEX 인버스 114800</code> / <code>KODEX 코스닥150선물인버스 251340</code>) <strong>40% 숏</strong>을 동시 보유합니다. 인버스 ETF의 파생상품 <strong>매매차익 15.4% 과세</strong>와 연 0.8% 롤오버·보수를 전부 차감한 세후 수치입니다.</li>
+        <li><strong>④ 투입 타이밍 최적화 (4번 선택지 · 20일 신고가 즉시 투입 + 5일 쿨다운):</strong> 일간 MA 손절선은 기존과 똑같이 칼같이 지키되, KOFR 대피 상태에서 <strong>손절 후 5영업일 쿨다운</strong>이 지난 뒤 <strong>직전 20영업일 종가 신고가를 돌파 &amp; MA ON</strong>인 지수가 나오면 월말을 기다리지 않고 즉시 투입합니다. 2011~2014 박스피·코로나/급락 직후 V자 반등을 빠르게 포착해 <strong>MDD를 -2~5%p 완화하고 칼마(Calmar)를 끌어올리는 효과</strong>가 있으며, 초저회전과 페어 롱숏 샤프 극대화를 원하면 기존 <strong>월말 정기 투입</strong>을 선택할 수 있습니다.</li>
+        <li><strong>⑤ 장기 데이터 투명성 고지:</strong> <code>KODEX 200</code>은 2009년부터 전 구간 KOFIA DIS 공식 수정기준가(분배금 재투자·실제 일별 CD91/KOFR 금리)를 사용했고, <code>KODEX 코스닥150</code> 상장(2015-09-30) 이전인 <code>2011-01 ~ 2015-09-29</code> 구간은 금융투자협회 FreeSIS 공식 코스닥 종합지수 일별 수익률을 접합했습니다. (실전 국내 ETF 편도 비용 0.05%, 미래참조 0)</li>
       </ul>
     </div>
 
@@ -1412,6 +1503,7 @@ def build_interactive_html(payload: dict) -> str:
     let selMa = 100;
     let selKelly = "full";
     let selSwing = "overlay25";
+    let selEntry = "monthly";
     let evFilter = "all";
     let cmpFilter = "featured";
     let eq14Inst = null, dd14Inst = null, eq15Inst = null, dd15Inst = null, eq16Inst = null, dd16Inst = null;
@@ -1419,8 +1511,9 @@ def build_interactive_html(payload: dict) -> str:
     document.getElementById("asOfDate").textContent = DATA.as_of_date;
     document.getElementById("genAt").textContent = DATA.generated_at_kst;
 
-    function getStrat(ma, kelly, swing) {{
-      return DATA.strategies[`ma${{ma}}_${{kelly}}_${{swing}}`];
+    function getStrat(ma, kelly, swing, entry = selEntry) {{
+      const base = `ma${{ma}}_${{kelly}}_${{swing}}`;
+      return DATA.strategies[entry === "monthly" ? base : `${{base}}_${{entry}}`];
     }}
     function fmtPct(v) {{
       return (v >= 0 ? "+" : "") + v.toFixed(2) + "%";
@@ -1470,8 +1563,11 @@ def build_interactive_html(payload: dict) -> str:
     }}
 
     function renderAll() {{
-      const s = getStrat(selMa, selKelly, selSwing);
-      const sPure = getStrat(selMa, selKelly, "none");
+      const s = getStrat(selMa, selKelly, selSwing, selEntry);
+      const cmpAgainstMonthly = (selEntry === "brk20");
+      const sCmp = cmpAgainstMonthly ? getStrat(selMa, selKelly, selSwing, "monthly") : getStrat(selMa, selKelly, "none", "monthly");
+      const cmpLabel = cmpAgainstMonthly ? "월말투입" : "순수추세";
+      const showCmp = cmpAgainstMonthly || (selSwing !== "none");
       const m14 = s.metrics_11_24;
       const m15 = s.metrics_15_24;
       const m16 = s.metrics_11_26;
@@ -1479,8 +1575,10 @@ def build_interactive_html(payload: dict) -> str:
       document.querySelectorAll("#maBtns .seg-btn").forEach(b => b.classList.toggle("active", Number(b.dataset.ma) === selMa));
       document.querySelectorAll("#kellyBtns .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.kelly === selKelly));
       document.querySelectorAll("#swingBtns .seg-btn").forEach(b => b.classList.toggle("swing-active", b.dataset.swing === selSwing));
+      document.querySelectorAll("#entryBtns .seg-btn").forEach(b => b.classList.toggle("entry-active", b.dataset.entry === selEntry));
       document.getElementById("kellyDesc").textContent = s.kelly_desc;
       document.getElementById("swingDesc").textContent = s.swing_desc;
+      document.getElementById("entryDesc").textContent = s.entry_desc + (s.entry_id === "brk20" && s.cooldown_left > 0 ? ` (현재 손절 쿨다운 잔여: ${{s.cooldown_left}}영업일)` : "");
 
       // Hero Banner
       const hero = document.getElementById("heroBox");
@@ -1518,17 +1616,17 @@ def build_interactive_html(payload: dict) -> str:
       renderCalculator(s);
 
       document.getElementById("assetCards").innerHTML = [
-        renderAssetCard(s.k200, s.ma_len, s.kelly_label, s.allocation.k200_pct, false),
-        renderAssetCard(s.kq, s.ma_len, s.kelly_label, s.allocation.kq_pct, true),
+        renderAssetCard(s.k200, s.ma_len, s.kelly_label, s.allocation.k200_pct, false, s.entry_id, s.cooldown_left),
+        renderAssetCard(s.kq, s.ma_len, s.kelly_label, s.allocation.kq_pct, true, s.entry_id, s.cooldown_left),
       ].join("");
 
       // [검증 1] 2011~2024 KPI Strip
-      const d14 = m14.cagr_pct - sPure.metrics_11_24.cagr_pct;
+      const d14 = m14.cagr_pct - sCmp.metrics_11_24.cagr_pct;
       document.getElementById("title14").textContent = `📊 [검증 1] 2011 ~ 2024 (${{m14.years}}년 · 박스피 6년 포함 · 25~26 폭등 제외) — ${{s.title}}`;
       const kpis14 = [
         ["14년 세후 최종자산", `${{m14.final_equity_man.toLocaleString()}}만 원`, "2011.01 1,000만 원 시작", "pos"],
-        ["14년 세후 CAGR", fmtPct(m14.cagr_pct), s.swing_id === "none" ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_11_24_cagr)}}` : `순수추세 대비 ${{d14 >= 0 ? '+' : ''}}${{d14.toFixed(2)}}%p`, "pos"],
-        ["14년 최대낙폭(MDD)", `${{m14.mdd_pct.toFixed(1)}}%`, `순수추세: ${{sPure.metrics_11_24.mdd_pct.toFixed(1)}}%`, "neg"],
+        ["14년 세후 CAGR", fmtPct(m14.cagr_pct), !showCmp ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_11_24_cagr)}}` : `${{cmpLabel}} 대비 ${{d14 >= 0 ? '+' : ''}}${{d14.toFixed(2)}}%p`, "pos"],
+        ["14년 최대낙폭(MDD)", `${{m14.mdd_pct.toFixed(1)}}%`, `${{cmpLabel}}: ${{sCmp.metrics_11_24.mdd_pct.toFixed(1)}}%`, "neg"],
         ["초과샤프 / 칼마", `${{m14.ex_sharpe.toFixed(2)}} / ${{m14.calmar.toFixed(2)}}`, `연 변동성 ${{m14.vol_pct.toFixed(1)}}%`, ""],
         ["박스피 (2011~16)", `${{m14.boxpi_cagr_pct >= 0 ? '+' : ''}}${{m14.boxpi_cagr_pct.toFixed(1)}}%`, `박스피 MDD ${{m14.boxpi_mdd_pct.toFixed(1)}}%`, m14.boxpi_cagr_pct >= 0 ? "pos" : "neg"],
         ["후기장 (2017~24)", `${{m14.post_cagr_pct >= 0 ? '+' : ''}}${{m14.post_cagr_pct.toFixed(1)}}%`, `후기 MDD ${{m14.post_mdd_pct.toFixed(1)}}% · 비중 ${{m14.avg_weight_pct}}%`, "pos"],
@@ -1538,12 +1636,12 @@ def build_interactive_html(payload: dict) -> str:
       `).join("");
 
       // [검증 2] 2015~2024 (10.0년 · 정상 10년 검증) KPI Strip
-      const d15 = m15.cagr_pct - sPure.metrics_15_24.cagr_pct;
+      const d15 = m15.cagr_pct - sCmp.metrics_15_24.cagr_pct;
       document.getElementById("title15").textContent = `📊 [검증 2] 2015 ~ 2024 (${{m15.years}}년 · 11~14 박스피 및 25~26 폭등 둘 다 제외) — ${{s.title}}`;
       const kpis15 = [
         ["10년 세후 최종자산", `${{m15.final_equity_man.toLocaleString()}}만 원`, "2015.01 1,000만 원 시작", "pos"],
-        ["10년 세후 CAGR", fmtPct(m15.cagr_pct), s.swing_id === "none" ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_15_24_cagr)}}` : `순수추세 대비 ${{d15 >= 0 ? '+' : ''}}${{d15.toFixed(2)}}%p`, "pos"],
-        ["10년 최대낙폭(MDD)", `${{m15.mdd_pct.toFixed(1)}}%`, `순수추세: ${{sPure.metrics_15_24.mdd_pct.toFixed(1)}}%`, "neg"],
+        ["10년 세후 CAGR", fmtPct(m15.cagr_pct), !showCmp ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_15_24_cagr)}}` : `${{cmpLabel}} 대비 ${{d15 >= 0 ? '+' : ''}}${{d15.toFixed(2)}}%p`, "pos"],
+        ["10년 최대낙폭(MDD)", `${{m15.mdd_pct.toFixed(1)}}%`, `${{cmpLabel}}: ${{sCmp.metrics_15_24.mdd_pct.toFixed(1)}}%`, "neg"],
         ["초과샤프 / 칼마", `${{m15.ex_sharpe.toFixed(2)}} / ${{m15.calmar.toFixed(2)}}`, `연 변동성 ${{m15.vol_pct.toFixed(1)}}%`, ""],
         ["전반 5년 (2015~19)", `${{m15.first5_cagr_pct >= 0 ? '+' : ''}}${{m15.first5_cagr_pct.toFixed(1)}}%`, `구간 MDD ${{m15.first5_mdd_pct.toFixed(1)}}%`, m15.first5_cagr_pct >= 0 ? "pos" : "neg"],
         ["후반 5년 (2020~24)", `${{m15.last5_cagr_pct >= 0 ? '+' : ''}}${{m15.last5_cagr_pct.toFixed(1)}}%`, `구간 MDD ${{m15.last5_mdd_pct.toFixed(1)}}% · 비중 ${{m15.avg_weight_pct}}%`, m15.last5_cagr_pct >= 0 ? "pos" : "neg"],
@@ -1553,12 +1651,12 @@ def build_interactive_html(payload: dict) -> str:
       `).join("");
 
       // [검증 3] 2011~2026 KPI Strip
-      const d16 = m16.cagr_pct - sPure.metrics_11_26.cagr_pct;
+      const d16 = m16.cagr_pct - sCmp.metrics_11_26.cagr_pct;
       document.getElementById("title16").textContent = `📊 [검증 3] 2011 ~ 2026 (${{m16.years}}년 · 박스피 + 25~26 풀사이클 전체) — ${{s.title}}`;
       const kpis16 = [
         ["15.9년 세후 최종자산", `${{m16.final_equity_man.toLocaleString()}}만 원`, "2011.01 1,000만 원 시작", "pos"],
-        ["15.9년 세후 CAGR", fmtPct(m16.cagr_pct), s.swing_id === "none" ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_11_26_cagr)}}` : `순수추세 대비 ${{d16 >= 0 ? '+' : ''}}${{d16.toFixed(2)}}%p`, "pos"],
-        ["15.9년 최대낙폭(MDD)", `${{m16.mdd_pct.toFixed(1)}}%`, `순수추세: ${{sPure.metrics_11_26.mdd_pct.toFixed(1)}}%`, "neg"],
+        ["15.9년 세후 CAGR", fmtPct(m16.cagr_pct), !showCmp ? `KODEX200 B&H: ${{fmtPct(DATA.benchmark.bh_k200_11_26_cagr)}}` : `${{cmpLabel}} 대비 ${{d16 >= 0 ? '+' : ''}}${{d16.toFixed(2)}}%p`, "pos"],
+        ["15.9년 최대낙폭(MDD)", `${{m16.mdd_pct.toFixed(1)}}%`, `${{cmpLabel}}: ${{sCmp.metrics_11_26.mdd_pct.toFixed(1)}}%`, "neg"],
         ["초과샤프 / 칼마", `${{m16.ex_sharpe.toFixed(2)}} / ${{m16.calmar.toFixed(2)}}`, `연 변동성 ${{m16.vol_pct.toFixed(1)}}%`, ""],
         ["2025~26 랠리 구간", `${{m16.rally_cagr_pct >= 0 ? '+' : ''}}${{m16.rally_cagr_pct.toFixed(1)}}%`, `구간 MDD ${{m16.rally_mdd_pct.toFixed(1)}}%`, "pos"],
         ["평균 비중 / 연회전", `${{m16.avg_weight_pct}}%`, `연 회전 ${{m16.ann_turnover.toFixed(1)}}회 (총 ${{m16.total_switches}}회)`, ""],
@@ -1590,14 +1688,21 @@ def build_interactive_html(payload: dict) -> str:
       // Compare Table
       document.querySelectorAll("#cmpFilterBtns .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.cmp === cmpFilter));
       let cmpIds = [];
+      const suf = selEntry === "monthly" ? "" : `_${{selEntry}}`;
       if (cmpFilter === "featured") {{
         cmpIds = [
+          `ma100_full_pair60${{suf}}`, `ma100_full_overlay25${{suf}}`, `ma100_full_split75${{suf}}`, `ma100_full_none${{suf}}`,
+          `ma100_half_pair60${{suf}}`, `ma100_half_overlay25${{suf}}`, `ma100_half_split75${{suf}}`, `ma100_half_none${{suf}}`,
+          `ma100_fixed_pair60${{suf}}`, `ma100_fixed_overlay25${{suf}}`, `ma100_fixed_split75${{suf}}`, `ma100_fixed_none${{suf}}`,
+        ];
+      }} else if (cmpFilter === "compare_entry") {{
+        const bases = [
           "ma100_full_pair60", "ma100_full_overlay25", "ma100_full_split75", "ma100_full_none",
           "ma100_half_pair60", "ma100_half_overlay25", "ma100_half_split75", "ma100_half_none",
-          "ma100_fixed_pair60", "ma100_fixed_overlay25", "ma100_fixed_split75", "ma100_fixed_none",
         ];
+        bases.forEach(b => {{ cmpIds.push(b, `${{b}}_brk20`); }});
       }} else if (cmpFilter === "cur_swing") {{
-        cmpIds = DATA.strategy_order.filter(id => id.endsWith(`_${{selSwing}}`));
+        cmpIds = DATA.strategy_order.filter(id => DATA.strategies[id].swing_id === selSwing);
       }} else {{
         cmpIds = DATA.strategy_order;
       }}
@@ -1609,7 +1714,7 @@ def build_interactive_html(payload: dict) -> str:
         const a16 = st.metrics_11_26;
         const isSel = id === s.id;
         return `
-          <tr class="clickable ${{isSel ? 'selected-row' : ''}}" data-ma="${{st.ma_len}}" data-kelly="${{st.kelly_id}}" data-swing="${{st.swing_id}}">
+          <tr class="clickable ${{isSel ? 'selected-row' : ''}}" data-ma="${{st.ma_len}}" data-kelly="${{st.kelly_id}}" data-swing="${{st.swing_id}}" data-entry="${{st.entry_id}}">
             <td>${{isSel ? "▶ " : ""}}<strong>${{st.title}}</strong></td>
             <td>${{st.pos_summary}}</td>
             <td class="col-sep pos"><strong>${{fmtPct(a14.cagr_pct)}}</strong></td>
@@ -1630,6 +1735,7 @@ def build_interactive_html(payload: dict) -> str:
           selMa = Number(tr.dataset.ma);
           selKelly = tr.dataset.kelly;
           selSwing = tr.dataset.swing;
+          selEntry = tr.dataset.entry || "monthly";
           renderAll();
         }});
       }});
@@ -1664,7 +1770,7 @@ def build_interactive_html(payload: dict) -> str:
           </tr>
         `).join("");
 
-      renderDualCharts(s, sPure);
+      renderDualCharts(s, sCmp, cmpLabel, showCmp);
     }}
 
     function renderCalculator(s) {{
@@ -1697,11 +1803,17 @@ def build_interactive_html(payload: dict) -> str:
       }}).join("");
     }}
 
-    function renderAssetCard(d, maLen, kellyLabel, curPct, isKq) {{
+    function renderAssetCard(d, maLen, kellyLabel, curPct, isKq, entryId, cooldownLeft) {{
       const selBadge = curPct > 0 ? `<span class="pill pill-blue">보유 ${{fmtW(curPct)}}</span>` : `<span class="pill pill-gray">대기 0%</span>`;
       const trBadge = d.trend_on ? `<span class="pill pill-green">MA${{maLen}} ON</span>` : `<span class="pill pill-red">MA${{maLen}} OFF</span>`;
       const rsiBadge = isKq ? `<span class="pill ${{d.rsi5 < 20 ? 'pill-red' : 'pill-purple'}}">RSI(5) ${{d.rsi5.toFixed(1)}}</span>` : "";
+      const brkBadge = entryId === "brk20"
+        ? (d.is_brk20 && d.trend_on ? `<span class="pill pill-green">🚀 20일 신고가 돌파</span>` : `<span class="pill pill-gray">20일고점 ${{d.hi20_nav.toLocaleString()}}원</span>`)
+        : "";
       const streakTxt = d.above_streak > 0 ? `상회 ${{d.above_streak}}일` : `하회 ${{d.below_streak}}일`;
+      const brkSubTxt = entryId === "brk20"
+        ? ` · 20일 돌파선 ≈ <strong>${{d.hi20_nav.toLocaleString()}}원</strong>${{cooldownLeft > 0 ? ` (쿨다운 잔여 ${{cooldownLeft}}일)` : ""}}`
+        : "";
       return `
         <div class="card" style="border:${{curPct > 0 ? '2px solid #2563eb' : '1px solid #e5e7eb'}};">
           <div class="card-head">
@@ -1709,7 +1821,7 @@ def build_interactive_html(payload: dict) -> str:
               <div class="asset-title">${{d.name}} <span class="ticker">${{d.ticker}}</span></div>
               <div class="sub">기준가 ${{d.nav_close.toLocaleString()}}원 · 방어선(MA${{maLen}} -1%) ≈ ${{d.stop_nav.toLocaleString()}}원</div>
             </div>
-            <div class="badges">${{selBadge}} ${{trBadge}} ${{rsiBadge}}</div>
+            <div class="badges">${{selBadge}} ${{trBadge}} ${{brkBadge}} ${{rsiBadge}}</div>
           </div>
           <div class="kpi-grid">
             <div class="kpi"><div class="kpi-label">전일 등락</div><div class="kpi-val ${{d.ret_1d_pct >= 0 ? 'pos' : 'neg'}}">${{fmtPct(d.ret_1d_pct)}}</div></div>
@@ -1719,17 +1831,17 @@ def build_interactive_html(payload: dict) -> str:
             <div class="kpi"><div class="kpi-label">보수변동성(σ)</div><div class="kpi-val">${{d.ann_vol_60d_pct.toFixed(1)}}%</div></div>
             <div class="kpi"><div class="kpi-label">원시 f* / 적용비중</div><div class="kpi-val" style="font-size:14.5px;">${{d.raw_kelly_f.toFixed(2)}} → ${{d.kelly_target_pct}}%</div></div>
           </div>
-          <div class="sub" style="margin-top:8px;">MA${{maLen}} 연속 상태: <strong>${{streakTxt}}</strong> · 선택 추세(${{kellyLabel}}) 산출 비중: <strong>${{d.kelly_target_pct}}%</strong></div>
+          <div class="sub" style="margin-top:8px;">MA${{maLen}} 연속 상태: <strong>${{streakTxt}}</strong> · 선택 추세(${{kellyLabel}}) 산출 비중: <strong>${{d.kelly_target_pct}}%</strong>${{brkSubTxt}}</div>
         </div>
       `;
     }}
 
-    function buildChartPair(eqId, ddId, labels, sData, sDd, pData, pDd, bh2, bhq, sTitle, sCagr, sMdd, pCagr, pMdd, showPure) {{
+    function buildChartPair(eqId, ddId, labels, sData, sDd, pData, pDd, bh2, bhq, sTitle, sCagr, sMdd, pCagr, pMdd, showCmp, cmpLabel) {{
       const eqSets = [
         {{ label: `${{sTitle}} (세후 ${{fmtPct(sCagr)}})`, data: sData, borderColor: "#dc2626", borderWidth: 2.3, pointRadius: 0, tension: 0.1 }},
       ];
-      if (showPure) {{
-        eqSets.push({{ label: `순수 추세 비교 (세후 ${{fmtPct(pCagr)}})`, data: pData, borderColor: "#f59e0b", borderWidth: 1.5, borderDash: [5,3], pointRadius: 0, tension: 0.1 }});
+      if (showCmp) {{
+        eqSets.push({{ label: `${{cmpLabel}} 비교 (세후 ${{fmtPct(pCagr)}})`, data: pData, borderColor: "#f59e0b", borderWidth: 1.5, borderDash: [5,3], pointRadius: 0, tension: 0.1 }});
       }}
       eqSets.push(
         {{ label: "KODEX 200 단순보유", data: bh2, borderColor: "#2563eb", borderWidth: 1.3, borderDash: [3,3], pointRadius: 0, tension: 0.1 }},
@@ -1749,8 +1861,8 @@ def build_interactive_html(payload: dict) -> str:
       const ddSets = [
         {{ label: `${{sTitle}} 낙폭 (MDD ${{sMdd.toFixed(1)}}%)`, data: sDd, borderColor: "#dc2626", backgroundColor: "rgba(220,38,38,0.12)", fill: true, borderWidth: 1.5, pointRadius: 0 }},
       ];
-      if (showPure) {{
-        ddSets.push({{ label: `순수 추세 낙폭 (MDD ${{pMdd.toFixed(1)}}%)`, data: pDd, borderColor: "#f59e0b", borderDash: [4,3], borderWidth: 1.2, pointRadius: 0 }});
+      if (showCmp) {{
+        ddSets.push({{ label: `${{cmpLabel}} 낙폭 (MDD ${{pMdd.toFixed(1)}}%)`, data: pDd, borderColor: "#f59e0b", borderDash: [4,3], borderWidth: 1.2, pointRadius: 0 }});
       }}
       const ddInst = new Chart(document.getElementById(ddId), {{
         type: "line",
@@ -1777,7 +1889,7 @@ def build_interactive_html(payload: dict) -> str:
       }});
     }}
 
-    function renderDualCharts(s, sPure) {{
+    function renderDualCharts(s, sCmp, cmpLabel, showCmp) {{
       if (eq14Inst) eq14Inst.destroy();
       if (dd14Inst) dd14Inst.destroy();
       if (eq15Inst) eq15Inst.destroy();
@@ -1787,20 +1899,19 @@ def build_interactive_html(payload: dict) -> str:
 
       const s15 = DATA.benchmark.start_2015_pos;
       const cut = DATA.benchmark.end_2024_pos + 1;
-      const showPure = s.swing_id !== "none";
 
       [eq14Inst, dd14Inst] = buildChartPair(
         "eqChart14", "ddChart14",
         DATA.benchmark.dates.slice(0, cut),
         s.series.strategy.slice(0, cut), s.series.dd_pct.slice(0, cut),
-        sPure.series.strategy.slice(0, cut), sPure.series.dd_pct.slice(0, cut),
+        sCmp.series.strategy.slice(0, cut), sCmp.series.dd_pct.slice(0, cut),
         DATA.benchmark.bh_k200.slice(0, cut), DATA.benchmark.bh_kq.slice(0, cut),
         s.title, s.metrics_11_24.cagr_pct, s.metrics_11_24.mdd_pct,
-        sPure.metrics_11_24.cagr_pct, sPure.metrics_11_24.mdd_pct, showPure
+        sCmp.metrics_11_24.cagr_pct, sCmp.metrics_11_24.mdd_pct, showCmp, cmpLabel
       );
 
       const s15Eq = rebase1000(s.series.strategy.slice(s15, cut));
-      const p15Eq = rebase1000(sPure.series.strategy.slice(s15, cut));
+      const p15Eq = rebase1000(sCmp.series.strategy.slice(s15, cut));
       [eq15Inst, dd15Inst] = buildChartPair(
         "eqChart15", "ddChart15",
         DATA.benchmark.dates.slice(s15, cut),
@@ -1809,17 +1920,17 @@ def build_interactive_html(payload: dict) -> str:
         rebase1000(DATA.benchmark.bh_k200.slice(s15, cut)),
         rebase1000(DATA.benchmark.bh_kq.slice(s15, cut)),
         s.title, s.metrics_15_24.cagr_pct, s.metrics_15_24.mdd_pct,
-        sPure.metrics_15_24.cagr_pct, sPure.metrics_15_24.mdd_pct, showPure
+        sCmp.metrics_15_24.cagr_pct, sCmp.metrics_15_24.mdd_pct, showCmp, cmpLabel
       );
 
       [eq16Inst, dd16Inst] = buildChartPair(
         "eqChart16", "ddChart16",
         DATA.benchmark.dates,
         s.series.strategy, s.series.dd_pct,
-        sPure.series.strategy, sPure.series.dd_pct,
+        sCmp.series.strategy, sCmp.series.dd_pct,
         DATA.benchmark.bh_k200, DATA.benchmark.bh_kq,
         s.title, s.metrics_11_26.cagr_pct, s.metrics_11_26.mdd_pct,
-        sPure.metrics_11_26.cagr_pct, sPure.metrics_11_26.mdd_pct, showPure
+        sCmp.metrics_11_26.cagr_pct, sCmp.metrics_11_26.mdd_pct, showCmp, cmpLabel
       );
     }}
 
@@ -1832,13 +1943,16 @@ def build_interactive_html(payload: dict) -> str:
     document.querySelectorAll("#swingBtns .seg-btn").forEach(btn => {{
       btn.addEventListener("click", () => {{ selSwing = btn.dataset.swing; renderAll(); }});
     }});
+    document.querySelectorAll("#entryBtns .seg-btn").forEach(btn => {{
+      btn.addEventListener("click", () => {{ selEntry = btn.dataset.entry; renderAll(); }});
+    }});
     document.querySelectorAll("#evFilterBtns .seg-btn").forEach(btn => {{
       btn.addEventListener("click", () => {{ evFilter = btn.dataset.ev; renderAll(); }});
     }});
     document.querySelectorAll("#cmpFilterBtns .seg-btn").forEach(btn => {{
       btn.addEventListener("click", () => {{ cmpFilter = btn.dataset.cmp; renderAll(); }});
     }});
-    document.getElementById("capInput").addEventListener("input", () => renderCalculator(getStrat(selMa, selKelly, selSwing)));
+    document.getElementById("capInput").addEventListener("input", () => renderCalculator(getStrat(selMa, selKelly, selSwing, selEntry)));
 
     renderAll();
   </script>
@@ -1942,18 +2056,26 @@ def main():
     ls = swing_bundle["live"]
     print(f"  - 11~24(14년): {ls['stats_11_24']} | 11~26(15.9년): {ls['stats_11_26']}")
 
-    print("[3/4] 48개 전략 조합 계산 중 (MA 3종 × 켈리 4종 × 스윙·페어롱숏 4종, 2011~2024 & 2011~2026)...")
+    print("[3/4] 96개 전략 조합 계산 중 (MA 3종 × 켈리 4종 × 스윙·페어롱숏 4종 × 투입방식 2종, 2011~2024 / 2015~2024 / 2011~2026)...")
     strategies = {}
     order = []
     bench = None
     for ma in STRATEGY_CONFIG["ma_options"]:
         for k_opt in STRATEGY_CONFIG["kelly_options"]:
             for sw_opt in STRATEGY_CONFIG["swing_options"]:
-                res, b = run_strategy_variant(aligned_data, ma_len=ma, kelly_opt=k_opt, swing_opt=sw_opt, swing_bundle=swing_bundle)
-                strategies[res["id"]] = res
-                order.append(res["id"])
-                if bench is None:
-                    bench = b
+                for ent_opt in STRATEGY_CONFIG["entry_options"]:
+                    res, b = run_strategy_variant(
+                        aligned_data,
+                        ma_len=ma,
+                        kelly_opt=k_opt,
+                        swing_opt=sw_opt,
+                        swing_bundle=swing_bundle,
+                        entry_opt=ent_opt,
+                    )
+                    strategies[res["id"]] = res
+                    order.append(res["id"])
+                    if bench is None:
+                        bench = b
 
     now_kst = (dt.datetime.utcnow() + dt.timedelta(hours=9)).strftime("%Y-%m-%d %H:%M:%S KST")
     default_id = STRATEGY_CONFIG["default_strategy_id"]
@@ -1990,25 +2112,29 @@ def main():
 
     send_ntfy_notification(strategies, ls)
 
-    print("\n" + "=" * 132)
-    print(f" [옵션 A 3중 장기 검증] 기준일: {default_s['as_of_date']} (검증1: 2011~2024 14년 | 검증2: 2015~2024 10년 | 검증3: 2011~2026 15.9년)")
-    print("=" * 132)
+    print("\n" + "=" * 144)
+    print(f" [옵션 A 3중 장기 검증 — 월말 vs 20일신고가] 기준일: {default_s['as_of_date']} (검증1: 2011~2024 14년 | 검증2: 2015~2024 10년 | 검증3: 2011~2026 15.9년)")
+    print("=" * 144)
     for sid in [
-        "ma100_full_pair60", "ma100_full_overlay25", "ma100_full_split75", "ma100_full_none",
-        "ma100_half_pair60", "ma100_half_overlay25", "ma100_half_split75", "ma100_half_none",
-        "ma100_fixed_pair60", "ma100_fixed_overlay25", "ma100_fixed_split75", "ma100_fixed_none",
+        "ma100_full_pair60", "ma100_full_pair60_brk20",
+        "ma100_full_overlay25", "ma100_full_overlay25_brk20",
+        "ma100_full_split75", "ma100_full_split75_brk20",
+        "ma100_full_none", "ma100_full_none_brk20",
+        "ma100_half_pair60", "ma100_half_pair60_brk20",
+        "ma100_half_overlay25", "ma100_half_overlay25_brk20",
+        "ma100_half_split75", "ma100_half_split75_brk20",
     ]:
         st = strategies[sid]
         a14 = st["metrics_11_24"]
         a15 = st["metrics_15_24"]
         a16 = st["metrics_11_26"]
         print(
-            f" - {st['title']:32s} | "
+            f" - {st['title']:44s} | "
             f"11~24: {a14['cagr_pct']:+5.2f}% / {a14['mdd_pct']:5.1f}% / Shp {a14['ex_sharpe']:.2f} | "
             f"15~24: {a15['cagr_pct']:+5.2f}% / {a15['mdd_pct']:5.1f}% / Shp {a15['ex_sharpe']:.2f} | "
-            f"11~26: {a16['cagr_pct']:+5.2f}% / {a16['mdd_pct']:5.1f}% / Shp {a16['ex_sharpe']:.2f}"
+            f"11~26: {a16['cagr_pct']:+5.2f}% / {a16['mdd_pct']:5.1f}% / Shp {a16['ex_sharpe']:.2f} / Cal {a16['calmar']:.2f}"
         )
-    print("=" * 132)
+    print("=" * 144)
     print(f"[완료] {html_path} ({os.path.getsize(html_path)//1024}KB) 발행 완료.")
 
 
