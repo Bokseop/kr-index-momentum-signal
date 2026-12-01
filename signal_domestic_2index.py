@@ -1078,9 +1078,11 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
         },
     }
 
-    # 벤치마크 14년/10년/16년 수치도 함께 전달
+    # 벤치마크 14년/10년/16년 수치 및 연도별 세후 수익률도 함께 전달
     bh2_s = pd.Series(bh_k200, index=bt_idx)
     bhq_s = pd.Series(bh_kq, index=bt_idx)
+    r_k2_bh = r_k2_at.copy(); r_k2_bh.iloc[0] = 0.0
+    r_kq_bh = r_kq_at.copy(); r_kq_bh.iloc[0] = 0.0
     bench = {
         "dates": [bt_idx[j].strftime("%Y-%m-%d") for j in sample_idx],
         "start_2015_pos": start_2015_sample_pos,
@@ -1093,6 +1095,14 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
         "bh_kq_11_24_cagr": round(((bhq_s.iloc[idx_2024_end] / bhq_s.iloc[0]) ** (1.0 / m_11_24["years"]) - 1.0) * 100, 2),
         "bh_kq_15_24_cagr": round(((bhq_s.iloc[idx_2024_end] / bhq_s.iloc[idx_2015_start]) ** (1.0 / m_15_24["years"]) - 1.0) * 100, 2),
         "bh_kq_11_26_cagr": round(((bhq_s.iloc[-1] / bhq_s.iloc[0]) ** (1.0 / m_11_26["years"]) - 1.0) * 100, 2),
+        "bh_k200_yearly": [
+            {"year": int(yr), "ret_pct": round(float((1.0 + grp).prod() - 1.0) * 100, 1)}
+            for yr, grp in r_k2_bh.groupby(bt_idx.year)
+        ],
+        "bh_kq_yearly": [
+            {"year": int(yr), "ret_pct": round(float((1.0 + grp).prod() - 1.0) * 100, 1)}
+            for yr, grp in r_kq_bh.groupby(bt_idx.year)
+        ],
     }
     return result, bench
 
@@ -1197,12 +1207,13 @@ def build_interactive_html(payload: dict) -> str:
     .section {{ margin-bottom:18px; }}
     .chart-box {{ height:290px; position:relative; }}
     .chart-box-sm {{ height:165px; position:relative; margin-top:12px; }}
-    .yr-grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(84px, 1fr)); gap:8px; }}
-    .yr-chip {{ border-radius:10px; padding:8px; text-align:center; border:1px solid var(--border); background:#f9fafb; }}
+    .yr-grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(108px, 1fr)); gap:8px; }}
+    .yr-chip {{ border-radius:10px; padding:8px 7px; text-align:center; border:1px solid var(--border); background:#f9fafb; }}
     .yr-chip.boxpi-yr {{ border-color:#fcd34d; background:#fffbeb; }}
     .yr-chip.rally-yr {{ border-color:#93c5fd; background:#eff6ff; }}
     .yr-chip .y {{ font-size:11.5px; color:var(--muted); font-weight:700; }}
-    .yr-chip .r {{ font-size:15px; font-weight:800; margin-top:2px; }}
+    .yr-chip .r {{ font-size:15.5px; font-weight:800; margin-top:2px; }}
+    .yr-chip .bh-ref {{ font-size:10.5px; color:#6b7280; margin-top:4px; padding-top:4px; border-top:1px dashed #e5e7eb; line-height:1.35; }}
     .rules {{ font-size:13.5px; color:#374151; margin:0; padding-left:18px; }}
     .rules li {{ margin-bottom:6px; }}
     .foot {{ text-align:center; font-size:12px; color:var(--muted); margin-top:24px; }}
@@ -1321,7 +1332,7 @@ def build_interactive_html(payload: dict) -> str:
 
     <!-- 연도별 수익률 (2011~2026 16년 전체) -->
     <div class="card section">
-      <h2>📅 선택 전략 연도별 세후 수익률 (2011 ~ 2026, 16년 전체) <span style="font-size:12px;color:#6b7280;font-weight:500;">노랑=박스피(11~16) · 파랑=대세랠리(25~26)</span></h2>
+      <h2>📅 선택 전략 연도별 세후 수익률 (2011 ~ 2026, 16년 전체) <span style="font-size:12px;color:#6b7280;font-weight:500;">하단 참고 = 코스피200·코스닥150 B&amp;H · 노랑=박스피(11~16) · 파랑=대세랠리(25~26)</span></h2>
       <div class="yr-grid" id="yrGrid"></div>
     </div>
 
@@ -1556,13 +1567,22 @@ def build_interactive_html(payload: dict) -> str:
         <div class="stat-card"><div class="stat-label">${{l}}</div><div class="stat-val ${{cls}}">${{v}}</div><div class="stat-sub">${{sub}}</div></div>
       `).join("");
 
-      // Yearly Returns Grid (2011~2026)
+      // Yearly Returns Grid (2011~2026, with KOSPI 200 & KOSDAQ 150 B&H references)
+      const bhK2Map = Object.fromEntries((DATA.benchmark.bh_k200_yearly || []).map(x => [x.year, x.ret_pct]));
+      const bhKqMap = Object.fromEntries((DATA.benchmark.bh_kq_yearly || []).map(x => [x.year, x.ret_pct]));
       document.getElementById("yrGrid").innerHTML = s.yearly.map(y => {{
         const cls = y.year <= 2016 ? "boxpi-yr" : (y.year >= 2025 ? "rally-yr" : "");
+        const k2v = bhK2Map[y.year] ?? 0;
+        const kqv = bhKqMap[y.year] ?? 0;
+        const fmtB = v => (v >= 0 ? "+" : "") + v.toFixed(1) + "%";
         return `
           <div class="yr-chip ${{cls}}">
             <div class="y">${{y.year}}년</div>
             <div class="r ${{y.ret_pct >= 0 ? 'pos' : 'neg'}}">${{y.ret_pct >= 0 ? '+' : ''}}${{y.ret_pct.toFixed(1)}}%</div>
+            <div class="bh-ref">
+              <div>200 <strong>${{fmtB(k2v)}}</strong></div>
+              <div>닥150 <strong>${{fmtB(kqv)}}</strong></div>
+            </div>
           </div>
         `;
       }}).join("");
