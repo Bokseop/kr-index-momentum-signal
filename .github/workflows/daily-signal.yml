@@ -16,10 +16,12 @@ on:
         default: "ma100_full_overlay25"
         options:
           - ma100_full_overlay25
+          - ma100_full_pair60_cr
           - ma100_full_pair60
           - ma100_full_split75
           - ma100_full_none
           - ma100_half_overlay25
+          - ma100_half_pair60_cr
           - ma100_half_pair60
           - ma100_half_split75
           - ma80_full_overlay25
@@ -63,7 +65,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/ace_krx_gold_nav.csv data/tiger_nasdaq100_nav.csv
+          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/freesis_kosdaq_credit.csv data/ace_krx_gold_nav.csv data/tiger_nasdaq100_nav.csv
           if git diff --staged --quiet; then
             echo "No signal changes to commit."
           else

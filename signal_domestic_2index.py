@@ -89,6 +89,19 @@ STRATEGY_CONFIG = {
             "desc": "차별화 장세(한쪽 추세ON + 반대쪽 MA OFF & 6M<0%)일 때만 강한 지수 60% 롱 + 반대 인버스(114800/251340) 40% 숏 동시 보유 (하락장 맨몸 숏 금지 · 인버스 차익 15.4% 세후 반영)",
         },
         {
+            "id": "pair60_cr",
+            "label": "페어 60/40 + 신용과열우회(Z>1.5) + 청산스윙 40% (최고 샤프)",
+            "short_label": "페어60/40+신용",
+            "cap": 0.40,
+            "carve_out": False,
+            "pair_ls": True,
+            "pair_long_cap": 0.60,
+            "pair_short_cap": 0.40,
+            "credit_avoid_z": 1.5,
+            "credit_swing_q4": True,
+            "desc": "차별화 페어 롱숏(60/40)에 FreeSIS 코스닥 신용잔고 역추세 필터 결합: 월말·신고가 진입 시 코스닥 시총 대비 신용비율 1년 Z>+1.5 과열이면 코스피200/KOFR로 우회하고, 유휴현금 단타는 신용 감소(신용≤MA20) 강제청산 동반 과매도 구간에만 최대 40%(1차 20%→2차 40%) 집중 투입 (공시지연 lag=1 엄격 반영)",
+        },
+        {
             "id": "none",
             "label": "스윙 미사용 (순수 추세)",
             "short_label": "순수 추세",
@@ -239,6 +252,125 @@ def update_csv_data(s: requests.Session, meta: dict) -> pd.DataFrame:
         raise
 
 
+def fetch_freesis_table(s: requests.Session, obj_nm: str, start_ymd: str, end_ymd: str) -> pd.DataFrame:
+    url = "https://freesis.kofia.or.kr/meta/getMetaDataList.do"
+    headers = {
+        "Content-Type": "application/json;charset=UTF-8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://freesis.kofia.or.kr/",
+    }
+    payload = {
+        "dmSearch": {
+            "OBJ_NM": obj_nm,
+            "tmpV1": "D",
+            "tmpV40": "1000000",
+            "tmpV41": "1",
+            "tmpV45": start_ymd,
+            "tmpV46": end_ymd,
+        }
+    }
+    r = s.post(url, data=json.dumps(payload), headers=headers, timeout=30)
+    r.raise_for_status()
+    return pd.DataFrame(r.json().get("ds1", []))
+
+
+def update_freesis_credit_data(s: requests.Session) -> pd.DataFrame:
+    """
+    금융투자협회 FreeSIS 공식 일별 코스닥 신용거래융자 잔고(STATSCU0100000070BO) 및
+    코스닥 시가총액(STATSCU0100000030BO)을 2009~최신일까지 갱신·저장.
+    """
+    data_path = os.path.join(DATA_DIR, "freesis_kosdaq_credit.csv")
+    existing = pd.read_csv(data_path, parse_dates=["date"]) if os.path.exists(data_path) else None
+    cur_year = dt.datetime.now().year
+    try:
+        fetch_from = f"{max(2009, cur_year - 1)}0101" if (existing is not None and len(existing) > 500) else "20090101"
+        fetch_to = f"{cur_year}1231"
+        cr_raw = fetch_freesis_table(s, "STATSCU0100000070BO", fetch_from, fetch_to)
+        mc_raw = fetch_freesis_table(s, "STATSCU0100000030BO", fetch_from, fetch_to)
+        if len(cr_raw) > 0 and len(mc_raw) > 0:
+            cr = pd.DataFrame({
+                "date": pd.to_datetime(cr_raw["TMPV1"], format="%Y%m%d"),
+                "credit_total_eok": pd.to_numeric(cr_raw["TMPV2"], errors="coerce") / 100.0,
+                "credit_kospi_eok": pd.to_numeric(cr_raw["TMPV3"], errors="coerce") / 100.0,
+                "credit_kq_eok": pd.to_numeric(cr_raw["TMPV4"], errors="coerce") / 100.0,
+            }).sort_values("date").drop_duplicates("date")
+            mc = pd.DataFrame({
+                "date": pd.to_datetime(mc_raw["TMPV1"], format="%Y%m%d"),
+                "kosdaq_index": pd.to_numeric(mc_raw["TMPV2"], errors="coerce"),
+                "market_cap_eok": pd.to_numeric(mc_raw["TMPV5"], errors="coerce") / 100.0,
+                "foreign_ratio": pd.to_numeric(mc_raw["TMPV7"], errors="coerce"),
+            }).sort_values("date").drop_duplicates("date")
+            fresh = pd.merge(mc, cr, on="date", how="outer").sort_values("date")
+            if existing is not None:
+                merged = pd.concat([existing, fresh], ignore_index=True)
+                merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+            else:
+                merged = fresh.reset_index(drop=True)
+            merged["credit_kq_eok"] = merged["credit_kq_eok"].ffill()
+            merged["market_cap_eok"] = merged["market_cap_eok"].ffill()
+            merged["cr_ratio_pct"] = merged["credit_kq_eok"] / merged["market_cap_eok"] * 100.0
+            merged.to_csv(data_path, index=False)
+            return merged
+    except Exception as e:
+        print(f"[경고] FreeSIS 코스닥 신용잔고 온라인 갱신 실패({e}) -> 로컬 캐시 사용")
+    if existing is not None:
+        return existing
+    raise RuntimeError("코스닥 신용잔고 데이터(data/freesis_kosdaq_credit.csv)를 불러올 수 없습니다.")
+
+
+def compute_credit_bundle(cr_df: pd.DataFrame, idx: pd.DatetimeIndex, bt_idx: pd.DatetimeIndex) -> dict:
+    """
+    공시지연 lag=1 (당일 t 종가 시점에 직전 거래일 t-1 공시 신용잔고만 사용) 엄격 반영.
+    """
+    d = cr_df.set_index("date").sort_index()
+    cr_lag = d["credit_kq_eok"].reindex(idx).ffill().shift(1)
+    mc_lag = d["market_cap_eok"].reindex(idx).ffill().shift(1)
+    ratio_lag = (cr_lag / mc_lag) * 100.0
+    cr_ma20 = cr_lag.rolling(20).mean()
+    rat_mean252 = ratio_lag.rolling(252).mean()
+    rat_std252 = ratio_lag.rolling(252).std()
+    rat_z252 = (ratio_lag - rat_mean252) / rat_std252.replace(0.0, np.nan)
+    cr_delev = (cr_lag <= cr_ma20).fillna(False)
+
+    ld = bt_idx[-1]
+    cr_val = float(cr_lag.loc[ld])
+    mc_val = float(mc_lag.loc[ld])
+    rat_val = float(ratio_lag.loc[ld])
+    ma20_val = float(cr_ma20.loc[ld])
+    z_val = float(rat_z252.loc[ld]) if not np.isnan(rat_z252.loc[ld]) else 0.0
+    is_delev = bool(cr_delev.loc[ld])
+    is_overheat = bool(z_val > 1.5)
+    raw_last_dt = d.dropna(subset=["credit_kq_eok"]).index[-1].strftime("%Y-%m-%d")
+
+    return {
+        "cr_lag": cr_lag,
+        "cr_ma20": cr_ma20,
+        "ratio_lag": ratio_lag,
+        "rat_z252": rat_z252,
+        "cr_delev": cr_delev,
+        "live": {
+            "ref_date": raw_last_dt,
+            "credit_jo": round(cr_val / 10000.0, 2),
+            "credit_eok": round(cr_val, 0),
+            "mcap_jo": round(mc_val / 10000.0, 1),
+            "ratio_pct": round(rat_val, 2),
+            "z252": round(z_val, 2),
+            "cr_vs_ma20_pct": round((cr_val / ma20_val - 1.0) * 100.0, 2) if ma20_val > 0 else 0.0,
+            "is_delev": is_delev,
+            "is_overheat": is_overheat,
+            "status_text": (
+                f"🔥 신용과열 경보 (Z={z_val:+.2f}>+1.5 · 코스닥 신규 진입 우회)"
+                if is_overheat
+                else (
+                    f"청산 진행 구간 (신용≤MA20 · RSI<20 시 40% 스윙 허가)"
+                    if is_delev
+                    else f"신용 확장 구간 (신용>MA20 · 물타기 과매도 스윙 보류)"
+                )
+            ),
+        },
+    }
+
+
 def reconstruct_total_return_nav(raw_df: pd.DataFrame) -> pd.DataFrame:
     d = raw_df.sort_values("date").drop_duplicates("date").reset_index(drop=True).copy()
     raw_diff = d["nav"].diff()
@@ -375,9 +507,10 @@ def summarize_trades(tr_list: list) -> dict:
     }
 
 
-def compute_kq_swing_signal(kq_close: pd.Series, kq_ret_at: pd.Series, bt_idx: pd.DatetimeIndex):
+def compute_kq_swing_signal(kq_close: pd.Series, kq_ret_at: pd.Series, bt_idx: pd.DatetimeIndex, entry_mask: pd.Series = None, mode_tag: str = ""):
     """
-    코스닥150 극단 과매도 1주일 분할 스윙 엔진 (미래참조 0, 2011~2024 및 2011~2026 통계 분리 집계).
+    코스닥150 극단 과매도 1주일 분할 스윙 엔진 (미래참조 0, 2011~2024 / 2015~2024 / 2011~2026 통계 분리 집계).
+    entry_mask가 주어지면 True인 날(예: 신용<=MA20 강제청산 동반)에만 신규 진입 허용.
     """
     rsi_s = compute_rsi(kq_close, STRATEGY_CONFIG["swing_rsi_len"])
     ent1 = STRATEGY_CONFIG["swing_entry_1"]
@@ -408,45 +541,50 @@ def compute_kq_swing_signal(kq_close: pd.Series, kq_ret_at: pd.Series, bt_idx: p
     tr_eq = 1.0
     prev_f = 0.0
 
+    tag_prefix = f"[{mode_tag}] " if mode_tag else ""
     for i, d in enumerate(bt_idx):
         px = float(kq_close.loc[d])
         rv = float(rsi_s.loc[d])
         r_day = float(kq_ret_at.iloc[i])
+        mask_ok = True if entry_mask is None else bool(entry_mask.loc[d])
 
         if not in_pos:
-            if rv < ent1:
+            if rv < ent1 and mask_ok:
                 in_pos = True
                 ent_px = px
                 hold_d = 0
                 if rv < ent2:
                     cur_f, cur_st = 1.0, 2
-                    rsn = f"코스닥150 극단 과매도 RSI(5)={rv:.1f}<{ent2:.0f} → 1·2차 동시 진입"
+                    rsn = f"{tag_prefix}코스닥150 극단 과매도 RSI(5)={rv:.1f}<{ent2:.0f} → 1·2차 동시 진입"
                 else:
                     cur_f, cur_st = 0.5, 1
-                    rsn = f"코스닥150 과매도 RSI(5)={rv:.1f}<{ent1:.0f} → 1차 분할 진입"
+                    rsn = f"{tag_prefix}코스닥150 과매도 RSI(5)={rv:.1f}<{ent1:.0f} → 1차 분할 진입"
+            elif rv < ent1 and not mask_ok:
+                cur_f, cur_st = 0.0, 0
+                rsn = f"{tag_prefix}RSI(5)={rv:.1f}<{ent1:.0f}이나 신용 확장(신용>MA20) 물타기 구간 → 진입 보류"
             else:
                 cur_f, cur_st = 0.0, 0
-                rsn = f"코스닥150 스윙 대기 (RSI(5)={rv:.1f})"
+                rsn = f"{tag_prefix}코스닥150 스윙 대기 (RSI(5)={rv:.1f})"
         else:
             hold_d += 1
             if rv >= ext_rsi:
                 in_pos = False
                 cur_f, cur_st = 0.0, 0
-                rsn = f"코스닥150 RSI(5)={rv:.1f}≥{ext_rsi:.0f} 반등 익절 청산 ({hold_d}일 보유)"
+                rsn = f"{tag_prefix}코스닥150 RSI(5)={rv:.1f}≥{ext_rsi:.0f} 반등 익절 청산 ({hold_d}일 보유)"
                 hold_d = 0
                 ent_px = 0.0
             elif hold_d >= max_hold:
                 in_pos = False
                 cur_f, cur_st = 0.0, 0
-                rsn = f"코스닥150 1주일({max_hold}영업일) 만기 자동 청산 (RSI={rv:.1f})"
+                rsn = f"{tag_prefix}코스닥150 1주일({max_hold}영업일) 만기 자동 청산 (RSI={rv:.1f})"
                 hold_d = 0
                 ent_px = 0.0
             else:
                 if cur_st == 1 and rv < ent2:
                     cur_f, cur_st = 1.0, 2
-                    rsn = f"코스닥150 추가 급락 RSI(5)={rv:.1f}<{ent2:.0f} → 2차 분할 증액 ({hold_d}/{max_hold}일)"
+                    rsn = f"{tag_prefix}코스닥150 추가 급락 RSI(5)={rv:.1f}<{ent2:.0f} → 2차 분할 증액 ({hold_d}/{max_hold}일)"
                 else:
-                    rsn = f"코스닥150 스윙 {cur_st}차 보유 중 ({hold_d}/{max_hold}일, RSI={rv:.1f})"
+                    rsn = f"{tag_prefix}코스닥150 스윙 {cur_st}차 보유 중 ({hold_d}/{max_hold}일, RSI={rv:.1f})"
 
         swing_frac[i] = cur_f
         swing_stage[i] = cur_st
@@ -560,7 +698,7 @@ def sub_cagr_mdd(ret_s: pd.Series, s_dt: str, e_dt: str):
     return round(((eq.iloc[-1] ** (1.0 / yrs)) - 1.0) * 100, 1), round(((eq / eq.cummax()) - 1.0).min() * 100, 1)
 
 
-def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: dict, swing_bundle: dict, entry_opt: dict = None):
+def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: dict, swing_bundle: dict, entry_opt: dict = None, credit_bundle: dict = None, swing_bundle_q4: dict = None):
     if entry_opt is None:
         entry_opt = STRATEGY_CONFIG["entry_options"][0]
     mom_days = STRATEGY_CONFIG["mom_days"]
@@ -572,6 +710,10 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     sw_carve = swing_opt["carve_out"]
     brk_days = int(entry_opt.get("brk_days", 0))
     cd_days = int(entry_opt.get("cooldown_days", 0))
+    cr_avoid_z = swing_opt.get("credit_avoid_z", None)
+    use_q4_swing = bool(swing_opt.get("credit_swing_q4", False))
+    active_sw_bundle = swing_bundle_q4 if (use_q4_swing and swing_bundle_q4 is not None) else swing_bundle
+    rat_z_s = credit_bundle["rat_z252"] if credit_bundle is not None else None
 
     idx = data["k200"].index.intersection(data["kq"].index).sort_values()
     k200_c = data["k200"]["adj_close"].loc[idx]
@@ -670,9 +812,9 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
     reasons = []
     alloc_hist = []
 
-    sw_frac_arr = swing_bundle["frac"]
-    sw_reasons = swing_bundle["reasons"]
-    rsi5_s = swing_bundle["rsi5_series"]
+    sw_frac_arr = active_sw_bundle["frac"]
+    sw_reasons = active_sw_bundle["reasons"]
+    rsi5_s = active_sw_bundle["rsi5_series"]
 
     for i in range(n):
         d = bt_idx[i]
@@ -694,6 +836,8 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
 
         mk2, mkq = m_k200.loc[d], m_kq.loc[d]
         on_k2, on_kq = int(st_k200.loc[d, "trend_on"]), int(st_kq.loc[d, "trend_on"])
+        rz_val = float(rat_z_s.loc[d]) if (rat_z_s is not None and not np.isnan(rat_z_s.loc[d])) else np.nan
+        kq_cr_blocked = (cr_avoid_z is not None) and (not np.isnan(rz_val)) and (rz_val > cr_avoid_z)
         p_tr_asset, p_tr_w = tr_asset, tr_w
         tr_reason = ""
         is_brk_entry_today = False
@@ -705,7 +849,7 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
             cands = []
             if not np.isnan(mk2) and mk2 > 0 and on_k2 == 1:
                 cands.append((mk2, "k200"))
-            if not np.isnan(mkq) and mkq > 0 and on_kq == 1:
+            if (not np.isnan(mkq)) and mkq > 0 and on_kq == 1 and (not kq_cr_blocked):
                 cands.append((mkq, "kq"))
             cands.sort(reverse=True)
             cand_asset = cands[0][1] if cands else "kofr"
@@ -717,7 +861,10 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
             else:
                 n_tr_asset = cand_asset
                 if n_tr_asset != p_tr_asset:
-                    tr_reason = "월말 모멘텀 선정" if n_tr_asset != "kofr" else "월말 전 종목 추세이탈 → KOFR 대피"
+                    if kq_cr_blocked and (not np.isnan(mkq)) and mkq > 0 and on_kq == 1:
+                        tr_reason = f"월말 코스닥 신용과열(Z={rz_val:+.2f}>{cr_avoid_z}) 우회 → " + ("KODEX 200 선정" if n_tr_asset == "k200" else "KOFR 대피")
+                    else:
+                        tr_reason = "월말 모멘텀 선정" if n_tr_asset != "kofr" else "월말 전 종목 추세이탈 → KOFR 대피"
         else:
             n_tr_asset = tr_asset
             if tr_asset == "k200" and on_k2 == 0:
@@ -735,7 +882,7 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
                 b_cands = []
                 if on_k2 == 1 and bool(brk_k200.loc[d]) and not np.isnan(mk2):
                     b_cands.append((mk2, "k200"))
-                if on_kq == 1 and bool(brk_kq.loc[d]) and not np.isnan(mkq):
+                if on_kq == 1 and bool(brk_kq.loc[d]) and (not np.isnan(mkq)) and (not kq_cr_blocked):
                     b_cands.append((mkq, "kq"))
                 b_cands.sort(reverse=True)
                 if b_cands:
@@ -1188,7 +1335,7 @@ def run_strategy_variant(data: dict, ma_len: int, kelly_opt: dict, swing_opt: di
 
 
 def build_interactive_html(payload: dict) -> str:
-    payload_json = json.dumps(payload, ensure_ascii=False)
+    payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -1336,11 +1483,12 @@ def build_interactive_html(payload: dict) -> str:
         </div>
       </div>
       <div class="sel-group" style="border-top:1px solid #f3f4f6; padding-top:12px;">
-        <div class="sel-label" style="color:#6d28d9;">3. ⚡ 박스피 단타 스윙 / 차별화 페어 롱숏 선택</div>
+        <div class="sel-label" style="color:#6d28d9;">3. ⚡ 박스피 단타 스윙 / 차별화 페어 롱숏 / 신용잔고 결합 선택</div>
         <div class="btn-row" id="swingBtns">
           <button class="seg-btn" data-swing="overlay25">유휴현금 25% 스윙 (공격 권장)</button>
           <button class="seg-btn" data-swing="split75">계좌 분리 75:25 (박스피 방어)</button>
           <button class="seg-btn" data-swing="pair60">차별화 페어 롱숏 60/40 (CAGR·MDD 최강)</button>
+          <button class="seg-btn" data-swing="pair60_cr">페어 60/40 + 신용과열우회(Z&gt;1.5) + 청산스윙 40% (최고 샤프)</button>
           <button class="seg-btn" data-swing="none">스윙 미사용 (순수 추세)</button>
         </div>
         <div class="sel-desc" id="swingDesc">-</div>
@@ -1430,10 +1578,10 @@ def build_interactive_html(payload: dict) -> str:
       <div class="action-head" style="margin-bottom:10px;">
         <h2 style="margin:0;">🏆 전략 백테스트 비교: 11~24 (14년) vs 15~24 (10년) vs 11~26 (15.9년) <span style="font-size:12px;color:#6b7280;font-weight:500;">(행 클릭 시 즉시 전환)</span></h2>
         <div class="btn-row" id="cmpFilterBtns">
-          <button class="seg-btn active" data-cmp="featured">핵심 추천 12종 (현재 투입방식)</button>
-          <button class="seg-btn" data-cmp="compare_entry">월말 vs 20일신고가 1:1 비교 (16종)</button>
+          <button class="seg-btn active" data-cmp="featured">핵심 추천 15종 (현재 투입방식)</button>
+          <button class="seg-btn" data-cmp="compare_entry">월말 vs 20일신고가 1:1 비교 (20종)</button>
           <button class="seg-btn" data-cmp="cur_swing">현재 모드 전체 (24종)</button>
-          <button class="seg-btn" data-cmp="all">전체 96종</button>
+          <button class="seg-btn" data-cmp="all">전체 120종</button>
         </div>
       </div>
       <div style="overflow-x:auto;">
@@ -1486,7 +1634,7 @@ def build_interactive_html(payload: dict) -> str:
       <ul class="rules">
         <li><strong>① 추세 엔진:</strong> 매월 말 <code>KODEX 200</code>·<code>코스닥150</code> 중 6M 모멘텀 &gt; 0% &amp; 일간 MA ON 1위 보유, 일간 MA 이탈 시 즉시 <code>KOFR</code> 대피. 축소추정 켈리(<code>f* = μ_shrink / max(σ_20, σ_60)²</code>)로 0~100% 자동 사이징.</li>
         <li><strong>② 코스닥150 1주일 분할 스윙 (최대 25% 캡):</strong> <code>RSI(5) &lt; 20</code> 시 1차 <strong>12.5%</strong>, <code>RSI(5) &lt; 15</code> 추가 급락 시 2차 <strong>25%</strong> 진입 → <code>RSI(5) ≥ 50</code> 반등 익절 또는 <strong>5영업일(1주일)</strong> 만기 자동 청산.</li>
-        <li><strong>③ 차별화 페어 롱숏 60/40 (3번 선택지):</strong> 하락장 맨몸 숏은 절대 치지 않고, <strong>한쪽 지수는 추세 ON &amp; <code>6M &gt; 0%</code> 롱 + 반대 지수는 <code>MA OFF &amp; 6M &lt; 0%</code> 약세인 진성 차별화 장세</strong>에서만 강한 지수 <strong>60% 롱</strong> + 반대 1x 인버스 ETF(<code>KODEX 인버스 114800</code> / <code>KODEX 코스닥150선물인버스 251340</code>) <strong>40% 숏</strong>을 동시 보유합니다. 인버스 ETF의 파생상품 <strong>매매차익 15.4% 과세</strong>와 연 0.8% 롤오버·보수를 전부 차감한 세후 수치입니다.</li>
+        <li><strong>③ 차별화 페어 롱숏 60/40 &amp; 신용잔고 결합 (3번 선택지):</strong> 하락장 맨몸 숏은 절대 치지 않고, <strong>한쪽 지수는 추세 ON &amp; <code>6M &gt; 0%</code> 롱 + 반대 지수는 <code>MA OFF &amp; 6M &lt; 0%</code> 약세인 진성 차별화 장세</strong>에서만 강한 지수 <strong>60% 롱</strong> + 반대 1x 인버스 ETF(<code>KODEX 인버스 114800</code> / <code>KODEX 코스닥150선물인버스 251340</code>) <strong>40% 숏</strong>을 동시 보유합니다. <strong><code>페어 60/40 + 신용과열우회(Z&gt;1.5) + 청산스윙 40%</code></strong> 옵션은 FreeSIS 공식 코스닥 신용거래융자 잔고(공시지연 <code>lag=1</code> 엄격 반영)를 결합해, 월말·신고가 진입 시 시총 대비 신용비율 1년 <code>Z &gt; +1.5</code> 과열이면 코스닥을 건너뛰고 코스피200/KOFR로 우회하며 유휴현금 단타도 신용이 감소(<code>신용 ≤ MA20</code>)하는 강제청산 동반 과매도 구간에만 최대 <strong>40%</strong>(1차 20%→2차 40%) 집중 투입합니다.</li>
         <li><strong>④ 투입 타이밍 최적화 (4번 선택지 · 20일 신고가 즉시 투입 + 5일 쿨다운):</strong> 일간 MA 손절선은 기존과 똑같이 칼같이 지키되, KOFR 대피 상태에서 <strong>손절 후 5영업일 쿨다운</strong>이 지난 뒤 <strong>직전 20영업일 종가 신고가를 돌파 &amp; MA ON</strong>인 지수가 나오면 월말을 기다리지 않고 즉시 투입합니다. 2011~2014 박스피·코로나/급락 직후 V자 반등을 빠르게 포착해 <strong>MDD를 -2~5%p 완화하고 칼마(Calmar)를 끌어올리는 효과</strong>가 있으며, 초저회전과 페어 롱숏 샤프 극대화를 원하면 기존 <strong>월말 정기 투입</strong>을 선택할 수 있습니다.</li>
         <li><strong>⑤ 장기 데이터 투명성 고지:</strong> <code>KODEX 200</code>은 2009년부터 전 구간 KOFIA DIS 공식 수정기준가(분배금 재투자·실제 일별 CD91/KOFR 금리)를 사용했고, <code>KODEX 코스닥150</code> 상장(2015-09-30) 이전인 <code>2011-01 ~ 2015-09-29</code> 구간은 금융투자협회 FreeSIS 공식 코스닥 종합지수 일별 수익률을 접합했습니다. (실전 국내 ETF 편도 비용 0.05%, 미래참조 0)</li>
       </ul>
@@ -1528,37 +1676,62 @@ def build_interactive_html(payload: dict) -> str:
     }}
 
     function renderSwingMonitor(s) {{
-      const sw = DATA.live_swing;
+      const isCrMode = s.swing_id === "pair60_cr";
+      const sw = isCrMode && DATA.live_swing_q4 ? DATA.live_swing_q4 : DATA.live_swing;
+      const cr = DATA.live_credit;
       const st14 = sw.stats_11_24;
       const st15 = sw.stats_15_24;
       const st16 = sw.stats_11_26;
       const rsi = sw.rsi5;
       const markerPos = Math.max(2, Math.min(98, rsi));
+      const c1 = isCrMode ? "20%" : "12.5%";
+      const c2 = isCrMode ? "40%" : "25%";
       let stageBadge = '<span class="pill pill-gray">단타 대기 (0%)</span>';
-      if (sw.stage === 1) stageBadge = `<span class="pill pill-purple">⚡ 1차 진입 (12.5% · ${{sw.hold_days}}/${{sw.max_hold_days}}일)</span>`;
-      if (sw.stage === 2) stageBadge = `<span class="pill pill-red">🔥 2차 풀캡 (25% · ${{sw.hold_days}}/${{sw.max_hold_days}}일)</span>`;
+      if (sw.stage === 1) stageBadge = `<span class="pill pill-purple">⚡ 1차 진입 (${{c1}} · ${{sw.hold_days}}/${{sw.max_hold_days}}일)</span>`;
+      if (sw.stage === 2) stageBadge = `<span class="pill pill-red">🔥 2차 풀캡 (${{c2}} · ${{sw.hold_days}}/${{sw.max_hold_days}}일)</span>`;
       const modeNote = s.swing_id === "none"
         ? '<span class="pill pill-gray">현재 선택 전략은 스윙 미적용</span>'
         : `<span class="pill pill-purple">현재 전략 단타 적용 비중: ${{fmtW(s.swing_active_pct)}}</span>`;
 
+      const crBadge = cr
+        ? (cr.is_overheat
+          ? `<span class="pill pill-red">🔥 신용과열 Z=${{cr.z252 >= 0 ? '+' : ''}}${{cr.z252.toFixed(2)}} (&gt;1.5 우회)</span>`
+          : (cr.is_delev
+            ? `<span class="pill pill-green">✅ 신용청산 구간 (MA20 대비 ${{cr.cr_vs_ma20_pct >= 0 ? '+' : ''}}${{cr.cr_vs_ma20_pct.toFixed(1)}}%)</span>`
+            : `<span class="pill pill-gray">신용확장 구간 (Z=${{cr.z252 >= 0 ? '+' : ''}}${{cr.z252.toFixed(2)}})</span>`))
+        : "";
+
+      const crStrip = cr ? `
+        <div style="margin-top:10px; padding:10px 12px; border-radius:10px; background:${{isCrMode ? '#ecfdf5' : '#f9fafb'}}; border:1px solid ${{isCrMode ? '#6ee7b7' : '#e5e7eb'}}; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; font-size:12.5px;">
+          <div>
+            <strong style="color:#065f46;">💳 코스닥 신용잔고 실시간 모니터 (FreeSIS · 공시지연 lag=1):</strong>
+            잔고 <strong>${{cr.credit_jo.toFixed(2)}}조 원</strong> (시총 대비 <strong>${{cr.ratio_pct.toFixed(2)}}%</strong>) ·
+            1년 Z-score <strong class="${{cr.is_overheat ? 'pos' : 'neg'}}">${{cr.z252 >= 0 ? '+' : ''}}${{cr.z252.toFixed(2)}}</strong> ·
+            20일 이평 대비 <strong>${{cr.cr_vs_ma20_pct >= 0 ? '+' : ''}}${{cr.cr_vs_ma20_pct.toFixed(2)}}%</strong>
+          </div>
+          <div style="color:#374151;">${{cr.status_text}}</div>
+        </div>
+      ` : "";
+
       document.getElementById("swingMonitor").innerHTML = `
         <div class="card-head" style="margin-bottom:8px;">
           <div>
-            <div class="asset-title" style="color:#5b21b6;">⚡ 코스닥150 극단 과매도 1주일 분할 스윙 모니터</div>
+            <div class="asset-title" style="color:#5b21b6;">⚡ 코스닥150 극단 과매도 1주일 분할 스윙${{isCrMode ? ' (신용청산 동반 전용 · 최대 40%)' : ' 모니터'}}</div>
             <div class="sub">${{sw.status_text}} · <strong>11~24:</strong> ${{st14.trades}}회 / 승률 ${{st14.win_rate_pct}}% / PF ${{st14.profit_factor}} · <strong>15~24(10년):</strong> ${{st15.trades}}회 / 승률 ${{st15.win_rate_pct}}% / PF ${{st15.profit_factor}} · <strong>11~26:</strong> ${{st16.trades}}회 / 승률 ${{st16.win_rate_pct}}% / PF ${{st16.profit_factor}}</div>
           </div>
-          <div class="badges">${{stageBadge}} ${{modeNote}}</div>
+          <div class="badges">${{stageBadge}} ${{crBadge}} ${{modeNote}}</div>
         </div>
         <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));">
           <div class="kpi"><div class="kpi-label">코스닥150 RSI(5)</div><div class="kpi-val ${{rsi < 20 ? 'pos' : (rsi >= 50 ? 'neg' : '')}}">${{rsi.toFixed(1)}}</div></div>
-          <div class="kpi"><div class="kpi-label">1차 / 2차 매수선</div><div class="kpi-val" style="font-size:15px;">&lt; 20 (12.5%) / &lt; 15 (25%)</div></div>
+          <div class="kpi"><div class="kpi-label">1차 / 2차 매수선</div><div class="kpi-val" style="font-size:15px;">&lt; 20 (${{c1}}) / &lt; 15 (${{c2}})</div></div>
           <div class="kpi"><div class="kpi-label">반등 익절 / 만기</div><div class="kpi-val" style="font-size:15px;">RSI ≥ 50 또는 5영업일</div></div>
           <div class="kpi"><div class="kpi-label">보유 경과 / 잔여일</div><div class="kpi-val" style="font-size:15px;">${{sw.stage > 0 ? sw.hold_days + '일 경과 (잔여 ' + sw.remain_days + '일)' : '대기 중'}}</div></div>
         </div>
         <div class="rsi-bar-wrap">
           <div class="rsi-bar-bg"><div class="rsi-marker" style="left:${{markerPos}}%;" title="RSI(5)=${{rsi}}"></div></div>
-          <div class="rsi-scale"><span>0 (극단과매도)</span><span>15 (2차 25%)</span><span>20 (1차 12.5%)</span><span>50 (반등 익절)</span><span>100</span></div>
+          <div class="rsi-scale"><span>0 (극단과매도)</span><span>15 (2차 ${{c2}})</span><span>20 (1차 ${{c1}})</span><span>50 (반등 익절)</span><span>100</span></div>
         </div>
+        ${{crStrip}}
       `;
     }}
 
@@ -1691,14 +1864,14 @@ def build_interactive_html(payload: dict) -> str:
       const suf = selEntry === "monthly" ? "" : `_${{selEntry}}`;
       if (cmpFilter === "featured") {{
         cmpIds = [
-          `ma100_full_pair60${{suf}}`, `ma100_full_overlay25${{suf}}`, `ma100_full_split75${{suf}}`, `ma100_full_none${{suf}}`,
-          `ma100_half_pair60${{suf}}`, `ma100_half_overlay25${{suf}}`, `ma100_half_split75${{suf}}`, `ma100_half_none${{suf}}`,
-          `ma100_fixed_pair60${{suf}}`, `ma100_fixed_overlay25${{suf}}`, `ma100_fixed_split75${{suf}}`, `ma100_fixed_none${{suf}}`,
+          `ma100_full_pair60_cr${{suf}}`, `ma100_full_pair60${{suf}}`, `ma100_full_overlay25${{suf}}`, `ma100_full_split75${{suf}}`, `ma100_full_none${{suf}}`,
+          `ma100_half_pair60_cr${{suf}}`, `ma100_half_pair60${{suf}}`, `ma100_half_overlay25${{suf}}`, `ma100_half_split75${{suf}}`, `ma100_half_none${{suf}}`,
+          `ma100_fixed_pair60_cr${{suf}}`, `ma100_fixed_pair60${{suf}}`, `ma100_fixed_overlay25${{suf}}`, `ma100_fixed_split75${{suf}}`, `ma100_fixed_none${{suf}}`,
         ];
       }} else if (cmpFilter === "compare_entry") {{
         const bases = [
-          "ma100_full_pair60", "ma100_full_overlay25", "ma100_full_split75", "ma100_full_none",
-          "ma100_half_pair60", "ma100_half_overlay25", "ma100_half_split75", "ma100_half_none",
+          "ma100_full_pair60_cr", "ma100_full_pair60", "ma100_full_overlay25", "ma100_full_split75", "ma100_full_none",
+          "ma100_half_pair60_cr", "ma100_half_pair60", "ma100_half_overlay25", "ma100_half_split75", "ma100_half_none",
         ];
         bases.forEach(b => {{ cmpIds.push(b, `${{b}}_brk20`); }});
       }} else if (cmpFilter === "cur_swing") {{
@@ -1742,7 +1915,8 @@ def build_interactive_html(payload: dict) -> str:
 
       // Breakdown & Events
       const ad = s.asset_days;
-      const bdKeys = s.swing_id === "pair60" ? ["k200", "kq", "pair_short", "swing", "kofr"] : ["k200", "kq", "swing", "kofr"];
+      const isPairMode = (s.swing_id === "pair60" || s.swing_id === "pair60_cr");
+      const bdKeys = isPairMode ? ["k200", "kq", "pair_short", "swing", "kofr"] : ["k200", "kq", "swing", "kofr"];
       document.getElementById("breakdownStrip").innerHTML = bdKeys.map(k => {{
         const b = ad[k];
         return `
@@ -1780,7 +1954,7 @@ def build_interactive_html(payload: dict) -> str:
         {{ key: "k200", name: "KODEX 200", ticker: "069500", pct: s.allocation.k200_pct, prev: s.prev_allocation.k200_pct, price: s.k200.nav_close }},
         {{ key: "kq", name: "KODEX 코스닥150", ticker: "229200", pct: s.allocation.kq_pct, prev: s.prev_allocation.kq_pct, price: s.kq.nav_close }},
       ];
-      if (s.swing_id === "pair60" || s.allocation.k200_short_pct > 0 || s.allocation.kq_short_pct > 0) {{
+      if (s.swing_id === "pair60" || s.swing_id === "pair60_cr" || s.allocation.k200_short_pct > 0 || s.allocation.kq_short_pct > 0) {{
         items.push(
           {{ key: "k200s", name: "KODEX 인버스 (1x 숏)", ticker: "114800", pct: s.allocation.k200_short_pct || 0, prev: s.prev_allocation.k200_short_pct || 0, price: 0 }},
           {{ key: "kqs", name: "코스닥150선물인버스 (1x 숏)", ticker: "251340", pct: s.allocation.kq_short_pct || 0, prev: s.prev_allocation.kq_short_pct || 0, price: 0 }}
@@ -2047,16 +2221,29 @@ def main():
             aligned_data[key] = splice_kosdaq_2009(aligned_data[key])
         print(f"  - {meta['name']} ({meta['ticker']}): {len(aligned_data[key])}영업일 ({aligned_data[key].index[0].strftime('%Y-%m-%d')} ~ {aligned_data[key].index[-1].strftime('%Y-%m-%d')})")
 
-    print("[2/4] 코스닥150 RSI(5)<20 1주일 분할 스윙 엔진 계산 중 (2011~2024 / 2011~2026)...")
+    print("[2/4] FreeSIS 코스닥 신용잔고 갱신 및 RSI(5)<20 1주일 분할 스윙 엔진(일반/청산동반) 계산 중...")
     idx_common = aligned_data["k200"].index.intersection(aligned_data["kq"].index).sort_values()
     bt_idx = idx_common[idx_common >= pd.Timestamp(STRATEGY_CONFIG["bt_start"])]
     tax = STRATEGY_CONFIG["tax_rate"]
     r_kq_at_bt = aligned_data["kq"].loc[bt_idx, "total_ret"] - tax * aligned_data["kq"].loc[bt_idx, "div_ret"]
+    cr_raw_df = update_freesis_credit_data(s)
+    credit_bundle = compute_credit_bundle(cr_raw_df, idx_common, bt_idx)
+    lc = credit_bundle["live"]
+    print(f"  - 코스닥 신용잔고(lag=1): {lc['credit_jo']:.2f}조 (시총대비 {lc['ratio_pct']:.2f}%, Z252={lc['z252']:+.2f}, MA20대비 {lc['cr_vs_ma20_pct']:+.2f}%) | {lc['status_text']}")
     swing_bundle = compute_kq_swing_signal(aligned_data["kq"]["adj_close"].loc[idx_common], r_kq_at_bt, bt_idx)
+    swing_bundle_q4 = compute_kq_swing_signal(
+        aligned_data["kq"]["adj_close"].loc[idx_common],
+        r_kq_at_bt,
+        bt_idx,
+        entry_mask=credit_bundle["cr_delev"],
+        mode_tag="청산동반",
+    )
     ls = swing_bundle["live"]
-    print(f"  - 11~24(14년): {ls['stats_11_24']} | 11~26(15.9년): {ls['stats_11_26']}")
+    ls_q4 = swing_bundle_q4["live"]
+    print(f"  - 일반 스윙 | 11~24: {ls['stats_11_24']} | 11~26: {ls['stats_11_26']}")
+    print(f"  - 청산 스윙 | 11~24: {ls_q4['stats_11_24']} | 11~26: {ls_q4['stats_11_26']}")
 
-    print("[3/4] 96개 전략 조합 계산 중 (MA 3종 × 켈리 4종 × 스윙·페어롱숏 4종 × 투입방식 2종, 2011~2024 / 2015~2024 / 2011~2026)...")
+    print("[3/4] 120개 전략 조합 계산 중 (MA 3종 × 켈리 4종 × 스윙·페어·신용 5종 × 투입방식 2종, 2011~2024 / 2015~2024 / 2011~2026)...")
     strategies = {}
     order = []
     bench = None
@@ -2071,6 +2258,8 @@ def main():
                         swing_opt=sw_opt,
                         swing_bundle=swing_bundle,
                         entry_opt=ent_opt,
+                        credit_bundle=credit_bundle,
+                        swing_bundle_q4=swing_bundle_q4,
                     )
                     strategies[res["id"]] = res
                     order.append(res["id"])
@@ -2086,6 +2275,8 @@ def main():
         "default_strategy_id": default_id,
         "strategy_order": order,
         "live_swing": ls,
+        "live_swing_q4": ls_q4,
+        "live_credit": lc,
         "benchmark": bench,
         "strategies": strategies,
     }
@@ -2096,6 +2287,8 @@ def main():
         "as_of_date": default_s["as_of_date"],
         "default_strategy_id": default_id,
         "live_swing": ls,
+        "live_swing_q4": ls_q4,
+        "live_credit": lc,
         "strategies": {
             k: {kk: vv for kk, vv in v.items() if kk != "series"}
             for k, v in strategies.items()
@@ -2113,16 +2306,16 @@ def main():
     send_ntfy_notification(strategies, ls)
 
     print("\n" + "=" * 144)
-    print(f" [옵션 A 3중 장기 검증 — 월말 vs 20일신고가] 기준일: {default_s['as_of_date']} (검증1: 2011~2024 14년 | 검증2: 2015~2024 10년 | 검증3: 2011~2026 15.9년)")
+    print(f" [옵션 A 3중 장기 검증 — 페어+신용 포함] 기준일: {default_s['as_of_date']} (검증1: 2011~2024 14년 | 검증2: 2015~2024 10년 | 검증3: 2011~2026 15.9년)")
     print("=" * 144)
     for sid in [
+        "ma100_full_pair60_cr", "ma100_full_pair60_cr_brk20",
         "ma100_full_pair60", "ma100_full_pair60_brk20",
         "ma100_full_overlay25", "ma100_full_overlay25_brk20",
         "ma100_full_split75", "ma100_full_split75_brk20",
         "ma100_full_none", "ma100_full_none_brk20",
-        "ma100_half_pair60", "ma100_half_pair60_brk20",
-        "ma100_half_overlay25", "ma100_half_overlay25_brk20",
-        "ma100_half_split75", "ma100_half_split75_brk20",
+        "ma100_half_pair60_cr", "ma100_half_pair60_cr_brk20",
+        "ma100_half_pair60", "ma100_half_overlay25",
     ]:
         st = strategies[sid]
         a14 = st["metrics_11_24"]
