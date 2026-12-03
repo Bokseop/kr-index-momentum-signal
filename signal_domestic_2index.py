@@ -70,6 +70,44 @@ STRATEGY_CONFIG = {
     ],
     "swing_options": [
         {
+            "id": "pair60_cr_sp50",
+            "label": "페어60/40+신용 + 대피자금 S&P500 50%/KOFR 50% (기본 · 최고 CAGR·칼마)",
+            "short_label": "페어+신용+S&P50",
+            "cap": 0.40,
+            "carve_out": False,
+            "pair_ls": True,
+            "pair_long_cap": 0.60,
+            "pair_short_cap": 0.40,
+            "credit_avoid_z": 1.5,
+            "credit_swing_q4": True,
+            "sp500_park_share": 0.50,
+            "desc": "페어60/40 + 코스닥 신용과열우회(Z>1.5) + 청산스윙 40% 전략에서 남는 대피·유휴자금을 KOFR 100% 대신 TIGER 미국S&P500(360750) 50% + KOFR 50% 반반으로 파킹 (박스피·국내 디커플링 구간 수익 극대화 · 글로벌 폭락 시 KOFR 50% 방파제 · 일반계좌 S&P500 매도 실현차익 15.4% 과세 엄격 반영)",
+        },
+        {
+            "id": "pair60_cr",
+            "label": "페어 60/40 + 신용과열우회(Z>1.5) + 청산스윙 40% (KOFR · 최고 샤프)",
+            "short_label": "페어60/40+신용",
+            "cap": 0.40,
+            "carve_out": False,
+            "pair_ls": True,
+            "pair_long_cap": 0.60,
+            "pair_short_cap": 0.40,
+            "credit_avoid_z": 1.5,
+            "credit_swing_q4": True,
+            "desc": "차별화 페어 롱숏(60/40)에 FreeSIS 코스닥 신용잔고 역추세 필터 결합: 월말·신고가 진입 시 코스닥 시총 대비 신용비율 1년 Z>+1.5 과열이면 코스피200/KOFR로 우회하고, 유휴현금 단타는 신용 감소(신용≤MA20) 강제청산 동반 과매도 구간에만 최대 40%(1차 20%→2차 40%) 집중 투입 (공시지연 lag=1 엄격 반영)",
+        },
+        {
+            "id": "pair60",
+            "label": "차별화 페어 롱숏 60/40 (CAGR·MDD 최강)",
+            "short_label": "페어 롱숏 60/40",
+            "cap": 0.25,
+            "carve_out": False,
+            "pair_ls": True,
+            "pair_long_cap": 0.60,
+            "pair_short_cap": 0.40,
+            "desc": "차별화 장세(한쪽 추세ON + 반대쪽 MA OFF & 6M<0%)일 때만 강한 지수 60% 롱 + 반대 인버스(114800/251340) 40% 숏 동시 보유 (하락장 맨몸 숏 금지 · 인버스 차익 15.4% 세후 반영)",
+        },
+        {
             "id": "overlay25",
             "label": "유휴현금 25% 스윙 (공격 권장)",
             "short_label": "유휴25% 스윙",
@@ -84,44 +122,6 @@ STRATEGY_CONFIG = {
             "cap": 0.25,
             "carve_out": True,
             "desc": "추세 엔진 75% + 코스닥150 1주일 분할 단타 25% 분리 운용 (2011~16 박스피 방어 · MDD -10%p 축소)",
-        },
-        {
-            "id": "pair60",
-            "label": "차별화 페어 롱숏 60/40 (CAGR·MDD 최강)",
-            "short_label": "페어 롱숏 60/40",
-            "cap": 0.25,
-            "carve_out": False,
-            "pair_ls": True,
-            "pair_long_cap": 0.60,
-            "pair_short_cap": 0.40,
-            "desc": "차별화 장세(한쪽 추세ON + 반대쪽 MA OFF & 6M<0%)일 때만 강한 지수 60% 롱 + 반대 인버스(114800/251340) 40% 숏 동시 보유 (하락장 맨몸 숏 금지 · 인버스 차익 15.4% 세후 반영)",
-        },
-        {
-            "id": "pair60_cr",
-            "label": "페어 60/40 + 신용과열우회(Z>1.5) + 청산스윙 40% (최고 샤프)",
-            "short_label": "페어60/40+신용",
-            "cap": 0.40,
-            "carve_out": False,
-            "pair_ls": True,
-            "pair_long_cap": 0.60,
-            "pair_short_cap": 0.40,
-            "credit_avoid_z": 1.5,
-            "credit_swing_q4": True,
-            "desc": "차별화 페어 롱숏(60/40)에 FreeSIS 코스닥 신용잔고 역추세 필터 결합: 월말·신고가 진입 시 코스닥 시총 대비 신용비율 1년 Z>+1.5 과열이면 코스피200/KOFR로 우회하고, 유휴현금 단타는 신용 감소(신용≤MA20) 강제청산 동반 과매도 구간에만 최대 40%(1차 20%→2차 40%) 집중 투입 (공시지연 lag=1 엄격 반영)",
-        },
-        {
-            "id": "pair60_cr_sp50",
-            "label": "페어60/40+신용 + 대피자금 S&P500 50%/KOFR 50% (최고 CAGR·칼마)",
-            "short_label": "페어+신용+S&P50",
-            "cap": 0.40,
-            "carve_out": False,
-            "pair_ls": True,
-            "pair_long_cap": 0.60,
-            "pair_short_cap": 0.40,
-            "credit_avoid_z": 1.5,
-            "credit_swing_q4": True,
-            "sp500_park_share": 0.50,
-            "desc": "페어60/40 + 코스닥 신용과열우회(Z>1.5) + 청산스윙 40% 전략에서 남는 대피·유휴자금을 KOFR 100% 대신 TIGER 미국S&P500(360750) 50% + KOFR 50% 반반으로 파킹 (박스피·국내 디커플링 구간 수익 극대화 · 글로벌 폭락 시 KOFR 50% 방파제 · 일반계좌 S&P500 매도 실현차익 15.4% 과세 엄격 반영)",
         },
         {
             "id": "none",
@@ -169,7 +169,7 @@ STRATEGY_CONFIG = {
     "bt_start": "2011-01-03",  # 2011년 첫 거래일 시작 (2009~2010 2년 워밍업)
     "bt_15_start": "2015-01-02",  # 2015~2024 정상 10년 검증 시작일
     "bt_mid_end": "2024-12-31",
-    "default_strategy_id": "ma100_full_overlay25",
+    "default_strategy_id": "ma100_full_pair60_cr_sp50",
 }
 
 
@@ -1575,11 +1575,11 @@ def build_interactive_html(payload: dict) -> str:
       <div class="sel-group" style="border-top:1px solid #f3f4f6; padding-top:12px;">
         <div class="sel-label" style="color:#6d28d9;">3. ⚡ 박스피 단타 스윙 / 차별화 페어 롱숏 / 신용잔고 결합 선택</div>
         <div class="btn-row" id="swingBtns">
+          <button class="seg-btn" data-swing="pair60_cr_sp50">페어60/40+신용 + S&amp;P500/KOFR 반반파킹 (기본 · 최고 CAGR·칼마)</button>
+          <button class="seg-btn" data-swing="pair60_cr">페어 60/40 + 신용과열우회(Z&gt;1.5) + 청산스윙 40% (KOFR · 최고 샤프)</button>
+          <button class="seg-btn" data-swing="pair60">차별화 페어 롱숏 60/40 (CAGR·MDD 최강)</button>
           <button class="seg-btn" data-swing="overlay25">유휴현금 25% 스윙 (공격 권장)</button>
           <button class="seg-btn" data-swing="split75">계좌 분리 75:25 (박스피 방어)</button>
-          <button class="seg-btn" data-swing="pair60">차별화 페어 롱숏 60/40 (CAGR·MDD 최강)</button>
-          <button class="seg-btn" data-swing="pair60_cr">페어 60/40 + 신용과열우회(Z&gt;1.5) + 청산스윙 40% (최고 샤프)</button>
-          <button class="seg-btn" data-swing="pair60_cr_sp50">페어60/40+신용 + S&amp;P500/KOFR 반반파킹 (최고 CAGR·칼마)</button>
           <button class="seg-btn" data-swing="none">스윙 미사용 (순수 추세)</button>
         </div>
         <div class="sel-desc" id="swingDesc">-</div>
@@ -1741,7 +1741,7 @@ def build_interactive_html(payload: dict) -> str:
     const DATA = {payload_json};
     let selMa = 100;
     let selKelly = "full";
-    let selSwing = "overlay25";
+    let selSwing = "pair60_cr_sp50";
     let selEntry = "monthly";
     let evFilter = "all";
     let cmpFilter = "featured";

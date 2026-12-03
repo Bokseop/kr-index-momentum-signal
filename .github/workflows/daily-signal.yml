@@ -11,20 +11,20 @@ on:
         type: boolean
         default: true
       strategy_id:
-        description: "알림 기준 전략 (기본: ma100_full_overlay25)"
+        description: "알림 기준 전략 (기본: ma100_full_pair60_cr_sp50)"
         type: choice
-        default: "ma100_full_overlay25"
+        default: "ma100_full_pair60_cr_sp50"
         options:
-          - ma100_full_overlay25
           - ma100_full_pair60_cr_sp50
           - ma100_full_pair60_cr
           - ma100_full_pair60
+          - ma100_full_overlay25
           - ma100_full_split75
           - ma100_full_none
-          - ma100_half_overlay25
           - ma100_half_pair60_cr_sp50
           - ma100_half_pair60_cr
           - ma100_half_pair60
+          - ma100_half_overlay25
           - ma100_half_split75
           - ma80_full_overlay25
           - ma60_full_overlay25
@@ -53,7 +53,7 @@ jobs:
       - name: Run Option A Live Signal Engine & ntfy Notification
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          NTFY_STRATEGY_ID: ${{ github.event.inputs.strategy_id || 'ma100_full_overlay25' }}
+          NTFY_STRATEGY_ID: ${{ github.event.inputs.strategy_id || 'ma100_full_pair60_cr_sp50' }}
           NTFY_FORCE_SEND: ${{ github.event.inputs.test_notify || 'false' }}
         run: python signal_domestic_2index.py
 
