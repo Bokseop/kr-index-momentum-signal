@@ -1,5 +1,5 @@
 {
-  "generated_at_kst": "2026-12-24 12:45:07 KST",
+  "generated_at_kst": "2026-12-25 12:24:23 KST",
   "as_of_date": "2026-12-01",
   "default_strategy_id": "ma100_full_pair60_cr_sp50",
   "live_swing": {
@@ -65,7 +65,7 @@
     }
   },
   "live_credit": {
-    "ref_date": "2026-12-01",
+    "ref_date": "2026-12-24",
     "credit_jo": 5.66,
     "credit_eok": 56583.0,
     "mcap_jo": 421.8,
