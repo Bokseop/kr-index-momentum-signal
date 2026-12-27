@@ -1,4 +1,4 @@
-name: "Daily Signal Update (Option A - Trend + KOSDAQ150 Swing)"
+name: "Daily Signal Update (A1 - Korea + US 4-Index)"
 
 on:
   schedule:
@@ -10,25 +10,6 @@ on:
         description: "ntfy 스마트폰 테스트 푸시 즉시 발송 여부"
         type: boolean
         default: true
-      strategy_id:
-        description: "알림 기준 전략 (기본: ma100_full_pair60_cr_sp50)"
-        type: choice
-        default: "ma100_full_pair60_cr_sp50"
-        options:
-          - ma100_full_pair60_cr_sp50
-          - ma100_full_pair60_cr
-          - ma100_full_pair60
-          - ma100_full_overlay25
-          - ma100_full_split75
-          - ma100_full_none
-          - ma100_half_pair60_cr_sp50
-          - ma100_half_pair60_cr
-          - ma100_half_pair60
-          - ma100_half_overlay25
-          - ma100_half_split75
-          - ma80_full_overlay25
-          - ma60_full_overlay25
-          - ma60_full_pair60
 
 permissions:
   contents: write
@@ -50,27 +31,20 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run Option A Live Signal Engine & ntfy Notification
+      - name: Run A1 Korea+US Unified Signal Engine & ntfy Notification
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          NTFY_STRATEGY_ID: ${{ github.event.inputs.strategy_id || 'ma100_full_pair60_cr_sp50' }}
           NTFY_FORCE_SEND: ${{ github.event.inputs.test_notify || 'false' }}
-        run: python signal_domestic_2index.py
-
-      - name: Run KRW Spot Gold Signal Engine
-        run: python signal_krw_gold.py
-
-      - name: Run TIGER NASDAQ-100 Signal Engine
-        run: python signal_nasdaq100.py
+        run: python signal_kr_us_a1.py
 
       - name: Commit and push updated signal dashboard
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/freesis_kosdaq_credit.csv data/tiger_sp500_nav.csv data/ace_krx_gold_nav.csv data/tiger_nasdaq100_nav.csv
+          git add docs/ data/kodex_200_nav.csv data/kodex_kosdaq150_nav.csv data/kodex_kofr_nav.csv data/freesis_kosdaq_credit.csv data/tiger_sp500_nav.csv data/tiger_nasdaq100_nav.csv
           if git diff --staged --quiet; then
             echo "No signal changes to commit."
           else
-            git commit -m "chore: update daily equity, KRW gold & NASDAQ-100 signals ($(TZ=Asia/Seoul date +'%Y-%m-%d'))"
+            git commit -m "chore: update daily A1 Korea+US signal ($(TZ=Asia/Seoul date +'%Y-%m-%d'))"
             git push
           fi
